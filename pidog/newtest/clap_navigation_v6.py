@@ -23,10 +23,10 @@ APPROACH_TIMEOUT = 60
 # Desired clearance between nose and object
 TARGET_GAP_CM = 5
 
-# Conservative estimate of sensor-to-nose offset
+# Estimated sensor-to-nose offset
 SENSOR_OFFSET_CM = 8.2
 
-# Additional margin for movement and stopping
+# Additional stopping margin
 STOP_MARGIN_CM = 3
 
 STOP_DISTANCE_CM = (
@@ -41,10 +41,18 @@ FRONT_TOLERANCE = 20
 VERIFY_TIMEOUT = 10
 
 SETTLE_TIME = 1.5
-ULTRASONIC_INTERVAL = 0.08
+ULTRASONIC_INTERVAL = 0.1
 
 DISTANCE_SAMPLES = 5
-MAX_SAMPLE_RETRIES = 2
+MAX_SAMPLE_RETRIES = 3
+
+# Temporary invalid reading handling
+MAX_INVALID_READINGS = 3
+INVALID_RETRY_DELAY = 0.1
+MAX_INVALID_TIME = 0.3
+
+# Require valid readings near the obstacle
+CAUTION_DISTANCE_CM = 40
 
 
 # ==========================================
@@ -59,6 +67,7 @@ def read_distance():
             nav.my_dog.ultrasonic.read()
         )
 
+        # Reject invalid measurements
         if not math.isfinite(distance):
             return None
 
@@ -95,7 +104,7 @@ def filtered_distance():
 
                 readings.append(distance)
 
-                # Never filter out a nearby obstacle
+                # Never ignore a nearby obstacle
                 if distance <= STOP_DISTANCE_CM:
 
                     return distance
@@ -107,13 +116,18 @@ def filtered_distance():
             [round(x, 1) for x in readings]
         )
 
-        # Require all measurements to be valid
+        # Require five valid measurements
         if len(readings) < DISTANCE_SAMPLES:
 
-            print("Invalid readings. Retrying...")
+            print(
+                f"Invalid readings. Retrying "
+                f"({attempt + 1}/"
+                f"{MAX_SAMPLE_RETRIES})..."
+            )
 
             continue
 
+        # Calculate median distance
         result = median(readings)
 
         print(
@@ -121,12 +135,47 @@ def filtered_distance():
             f"{result:.1f} cm"
         )
 
-        # Do not reject distant readings simply
-        # because their spread is greater than 20 cm
+        # Near the board, use the closest reading
+        # rather than relying only on the median
+        if min(readings) <= CAUTION_DISTANCE_CM:
+
+            result = min(readings)
+
+            print(
+                f"Close-range distance: "
+                f"{result:.1f} cm"
+            )
 
         return result
 
+    # Unable to obtain reliable measurements
     return None
+
+
+# ==========================================
+# DISPLAY STOPPING DISTANCE
+# ==========================================
+
+def display_target_reached(distance):
+
+    clearance = max(
+        0,
+        distance - SENSOR_OFFSET_CM
+    )
+
+    print("\n================================")
+    print("     STOPPING THRESHOLD REACHED")
+    print("================================")
+
+    print(
+        f"Sensor distance: "
+        f"{distance:.1f} cm"
+    )
+
+    print(
+        f"Estimated nose clearance: "
+        f"{clearance:.1f} cm"
+    )
 
 
 # ==========================================
@@ -150,14 +199,16 @@ def walk_forward():
     )
 
     completed_steps = 0
-
     approach_start = monotonic()
 
     try:
 
         while completed_steps < MAX_WALK_STEPS:
 
-            # Check total approach time
+            # ==================================
+            # CHECK TOTAL APPROACH TIME
+            # ==================================
+
             if (
                 monotonic() - approach_start
                 > APPROACH_TIMEOUT
@@ -167,7 +218,10 @@ def walk_forward():
 
                 return False
 
-            # Check distance while stationary
+            # ==================================
+            # CHECK DISTANCE BEFORE WALKING
+            # ==================================
+
             distance = filtered_distance()
 
             if distance is None:
@@ -177,12 +231,18 @@ def walk_forward():
 
                 return False
 
+            # Check whether target is reached
             if distance <= STOP_DISTANCE_CM:
 
-                print("\nTARGET DISTANCE REACHED")
-                print(f"Distance: {distance:.1f} cm")
+                display_target_reached(distance)
 
                 return True
+
+            # Save most recent valid measurement
+            last_valid_distance = distance
+            last_valid_time = monotonic()
+
+            invalid_count = 0
 
             print(
                 f"\nWalking cycle: "
@@ -192,7 +252,10 @@ def walk_forward():
 
             start_time = monotonic()
 
-            # Execute working forward gait
+            # ==================================
+            # START FORWARD MOVEMENT
+            # ==================================
+
             nav.my_dog.do_action(
                 "forward",
                 step_count=1,
@@ -200,61 +263,140 @@ def walk_forward():
                 pitch_comp=0
             )
 
-            # Monitor distance during movement
+            # ==================================
+            # MONITOR WHILE WALKING
+            # ==================================
+
             while not nav.my_dog.is_legs_done():
 
+                # Check walking timeout
                 if (
                     monotonic() - start_time
                     > WALK_TIMEOUT
                 ):
 
-                    raise RuntimeError(
-                        "Walking timed out."
+                    nav.my_dog.body_stop()
+
+                    raise SystemExit(
+                        "Walking timed out. "
+                        "Check robot posture."
+                    )
+
+                # Check total approach timeout
+                if (
+                    monotonic() - approach_start
+                    > APPROACH_TIMEOUT
+                ):
+
+                    nav.my_dog.body_stop()
+
+                    raise SystemExit(
+                        "Approach timed out. "
+                        "Check robot posture."
                     )
 
                 distance = read_distance()
 
+                # ==================================
+                # HANDLE INVALID READINGS
+                # ==================================
+
                 if distance is None:
 
-                    raise RuntimeError(
-                        "Invalid distance during walking."
+                    invalid_count += 1
+
+                    print(
+                        f"Invalid reading "
+                        f"({invalid_count}/"
+                        f"{MAX_INVALID_READINGS})."
                     )
+
+                    # Do not continue blindly near
+                    # the obstacle
+                    if (
+                        last_valid_distance
+                        <= CAUTION_DISTANCE_CM
+                    ):
+
+                        nav.my_dog.body_stop()
+
+                        raise SystemExit(
+                            "Distance reading lost "
+                            "near obstacle. "
+                            "Check robot posture."
+                        )
+
+                    # Stop after repeated invalid
+                    # readings or excessive delay
+                    if (
+                        invalid_count
+                        >= MAX_INVALID_READINGS
+                        or monotonic() - last_valid_time
+                        >= MAX_INVALID_TIME
+                    ):
+
+                        nav.my_dog.body_stop()
+
+                        raise SystemExit(
+                            "Ultrasonic readings lost. "
+                            "Check robot posture."
+                        )
+
+                    print("Retrying ultrasonic sensor...")
+
+                    sleep(INVALID_RETRY_DELAY)
+
+                    continue
+
+                # ==================================
+                # VALID READING RECEIVED
+                # ==================================
+
+                if invalid_count > 0:
+
+                    print("Ultrasonic reading recovered.")
+
+                invalid_count = 0
+
+                last_valid_distance = distance
+                last_valid_time = monotonic()
 
                 print(f"Distance: {distance:.1f} cm")
 
-                # Immediately request a stop
-                # when the object is too close
+                # ==================================
+                # STOPPING DISTANCE CHECK
+                # ==================================
+
                 if distance <= STOP_DISTANCE_CM:
 
                     nav.my_dog.body_stop()
 
-                    print("\nTARGET DISTANCE REACHED")
-
-                    print(
-                        f"Sensor distance: "
-                        f"{distance:.1f} cm"
-                    )
-
-                    print(
-                        f"Estimated nose clearance: "
-                        f"{max(0, distance - SENSOR_OFFSET_CM):.1f} cm"
-                    )
+                    display_target_reached(distance)
 
                     # An interrupted gait may leave
                     # the robot in an unstable posture
                     raise SystemExit(
-                        "Approach stopped. "
+                        "Approach stopped during gait. "
                         "Check posture before restarting."
                     )
 
                 sleep(ULTRASONIC_INTERVAL)
 
+            # ==================================
+            # COMPLETE CURRENT GAIT CYCLE
+            # ==================================
+
             nav.my_dog.wait_all_done()
 
             completed_steps += 1
 
+            print(
+                f"Walking cycle "
+                f"{completed_steps} completed."
+            )
+
             # Allow vibrations to settle
-            sleep(0.3)
+            sleep(0.5)
 
         print("\nMaximum walking cycles reached.")
 
@@ -262,6 +404,7 @@ def walk_forward():
 
     finally:
 
+        # Ensure motor movement stops
         nav.my_dog.body_stop()
 
         print(
@@ -286,8 +429,19 @@ def navigate(ears, device, rate):
 
     print("One side clap: Rotate")
     print("Two front claps: Approach")
-    print("Target nose clearance: 5 cm")
+
+    print(
+        f"Target nose clearance: "
+        f"{TARGET_GAP_CM} cm"
+    )
+
+    print(
+        f"Sensor stopping threshold: "
+        f"{STOP_DISTANCE_CM:.1f} cm"
+    )
+
     print("Automatic obstacle stopping enabled")
+    print("Temporary sensor error recovery enabled")
     print("Press Ctrl+C to stop.")
 
     while True:
@@ -309,6 +463,7 @@ def navigate(ears, device, rate):
 
             print("\nSound detected in FRONT.")
 
+            # First front clap
             if (
                 front_confirmation is None
                 or now - front_confirmation
@@ -328,6 +483,7 @@ def navigate(ears, device, rate):
 
                 continue
 
+            # Second front clap
             front_confirmation = None
 
             print("Front confirmation: 2/2")
@@ -343,6 +499,7 @@ def navigate(ears, device, rate):
 
         else:
 
+            # Reset front clap confirmation
             front_confirmation = None
 
             if target > 0:
