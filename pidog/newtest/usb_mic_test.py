@@ -7,9 +7,8 @@ from time import sleep
 # CONFIGURATION
 # ==========================================
 
-SAMPLE_RATE = 16000
-BLOCK_SIZE = 1024
 MIC_NAME = "USB PnP Sound Device"
+BLOCK_SIZE = 1024
 
 # ==========================================
 # FIND USB MICROPHONE
@@ -30,8 +29,17 @@ for index, device in enumerate(sd.query_devices()):
 if device_index is None:
     raise RuntimeError("USB microphone not found.")
 
+# Get microphone information
+device_info = sd.query_devices(device_index)
+
+# Automatically determine sample rate
+SAMPLE_RATE = int(device_info["default_samplerate"])
+
 print("USB microphone detected.")
 print(f"Device index: {device_index}")
+print(f"Device name: {device_info['name']}")
+print(f"Sample rate: {SAMPLE_RATE} Hz")
+print(f"Channels: {device_info['max_input_channels']}")
 
 # ==========================================
 # AUDIO CALLBACK
@@ -48,7 +56,7 @@ def audio_callback(indata, frames, time, status):
     # Calculate peak amplitude
     peak = np.max(np.abs(indata))
 
-    # Convert RMS to decibels relative to full scale
+    # Convert to decibels
     db = 20 * np.log10(max(float(rms), 1e-10))
 
     print(
@@ -64,7 +72,7 @@ def audio_callback(indata, frames, time, status):
 try:
 
     print("\n================================")
-    print("    USB Microphone Test")
+    print("     USB Microphone Test")
     print("================================")
     print("Waiting for sound...")
     print("Press Ctrl+C to stop.\n")
