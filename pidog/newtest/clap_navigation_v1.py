@@ -5,7 +5,7 @@ import math
 from time import sleep, monotonic
 
 # Import our working navigation controller
-import clap_navigation_v3 as nav
+import clap_navigation as nav
 
 # ==========================================
 # CONFIGURATION
