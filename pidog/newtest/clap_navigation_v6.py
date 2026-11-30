@@ -1,0 +1,342 @@
+
+#!/usr/bin/env python3
+
+import math
+
+from time import sleep, monotonic
+from statistics import median
+
+# Import working sound and IMU controller
+import clap_navigation as nav
+
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+WALK_SPEED = 98
+MAX_WALK_STEPS = 20
+
+WALK_TIMEOUT = 10
+APPROACH_TIMEOUT = 60
+
+STOP_DISTANCE_CM = 20
+MAX_DISTANCE_CM = 400
+
+FRONT_TOLERANCE = 20
+VERIFY_TIMEOUT = 10
+
+SETTLE_TIME = 1.5
+ULTRASONIC_INTERVAL = 0.1
+
+DISTANCE_SAMPLES = 5
+MAX_DISTANCE_SPREAD = 20
+
+
+# ==========================================
+# READ ULTRASONIC SENSOR
+# ==========================================
+
+def read_distance():
+
+    try:
+
+        distance = float(
+            nav.my_dog.ultrasonic.read()
+        )
+
+        if not math.isfinite(distance):
+            return None
+
+        if distance <= 0:
+            return None
+
+        if distance > MAX_DISTANCE_CM:
+            return None
+
+        return distance
+
+    except Exception as error:
+
+        print(f"Ultrasonic error: {error}")
+
+        return None
+
+
+# ==========================================
+# FILTER ULTRASONIC MEASUREMENTS
+# ==========================================
+
+def filtered_distance():
+
+    readings = []
+
+    for _ in range(DISTANCE_SAMPLES):
+
+        distance = read_distance()
+
+        if distance is None:
+
+            print("Invalid ultrasonic reading.")
+
+            return None
+
+        # Stop immediately for a nearby object
+        if distance <= STOP_DISTANCE_CM:
+
+            return distance
+
+        readings.append(distance)
+
+        sleep(ULTRASONIC_INTERVAL)
+
+    result = median(readings)
+
+    spread = max(readings) - min(readings)
+
+    print(
+        "Raw readings:",
+        [round(x, 1) for x in readings]
+    )
+
+    print(f"Filtered distance: {result:.1f} cm")
+
+    # Reject uncertain measurements
+    if spread > MAX_DISTANCE_SPREAD:
+
+        print("Unstable ultrasonic readings.")
+
+        return None
+
+    return result
+
+
+# ==========================================
+# CONTINUOUS FORWARD APPROACH
+# ==========================================
+
+def walk_forward():
+
+    print("\n================================")
+    print("     AUTOMATIC APPROACH")
+    print("================================")
+
+    print(f"Stopping distance: {STOP_DISTANCE_CM} cm")
+
+    completed_steps = 0
+
+    approach_start = monotonic()
+
+    try:
+
+        while completed_steps < MAX_WALK_STEPS:
+
+            # Limit total approach duration
+            if (
+                monotonic() - approach_start
+                > APPROACH_TIMEOUT
+            ):
+
+                print("Approach timeout.")
+
+                return False
+
+            # Check distance while stationary
+            distance = filtered_distance()
+
+            if distance is None:
+
+                print("Distance uncertain. Stopping.")
+
+                return False
+
+            if distance <= STOP_DISTANCE_CM:
+
+                print("\nTARGET DISTANCE REACHED")
+                print(f"Distance: {distance:.1f} cm")
+
+                return True
+
+            print(
+                f"\nWalking cycle: "
+                f"{completed_steps + 1}/"
+                f"{MAX_WALK_STEPS}"
+            )
+
+            start_time = monotonic()
+
+            # Use original working forward gait
+            nav.my_dog.do_action(
+                "forward",
+                step_count=1,
+                speed=WALK_SPEED,
+                pitch_comp=0
+            )
+
+            # Monitor distance during movement
+            while not nav.my_dog.is_legs_done():
+
+                if (
+                    monotonic() - start_time
+                    > WALK_TIMEOUT
+                ):
+
+                    raise RuntimeError(
+                        "Walking timed out."
+                    )
+
+                distance = read_distance()
+
+                if distance is None:
+
+                    raise RuntimeError(
+                        "Invalid distance during walking."
+                    )
+
+                print(f"Distance: {distance:.1f} cm")
+
+                if distance <= STOP_DISTANCE_CM:
+
+                    nav.my_dog.body_stop()
+
+                    print("\nTARGET DISTANCE REACHED")
+                    print(f"Distance: {distance:.1f} cm")
+
+                    # Exit for posture inspection after
+                    # interrupting an unfinished gait
+                    raise SystemExit(
+                        "Approach stopped during gait. "
+                        "Check posture before restarting."
+                    )
+
+                sleep(ULTRASONIC_INTERVAL)
+
+            nav.my_dog.wait_all_done()
+
+            completed_steps += 1
+
+            # Allow movement vibrations to settle
+            sleep(0.3)
+
+        print("\nMaximum walking distance reached.")
+
+        return True
+
+    finally:
+
+        nav.my_dog.body_stop()
+
+        print(
+            f"Completed walking cycles: "
+            f"{completed_steps}"
+        )
+
+        sleep(SETTLE_TIME)
+
+
+# ==========================================
+# SOUND NAVIGATION
+# ==========================================
+
+def navigate(ears, device, rate):
+
+    front_confirmation = None
+
+    print("\n================================")
+    print("   PIDOG CLAP NAVIGATION V6")
+    print("================================")
+
+    print("One side clap: Rotate")
+    print("Two front claps: Approach")
+    print("Automatic obstacle stopping enabled")
+    print("Press Ctrl+C to stop.")
+
+    while True:
+
+        # Wait for one validated clap
+        target = nav.listen_one(
+            ears,
+            device,
+            rate
+        )
+
+        # ==================================
+        # FRONT SOUND
+        # ==================================
+
+        if abs(target) <= FRONT_TOLERANCE:
+
+            now = monotonic()
+
+            print("\nSound detected in FRONT.")
+
+            if (
+                front_confirmation is None
+                or now - front_confirmation
+                > VERIFY_TIMEOUT
+            ):
+
+                front_confirmation = now
+
+                print("Front confirmation: 1/2")
+
+                print(
+                    "Clap again when READY "
+                    "to begin approaching."
+                )
+
+                sleep(nav.CLAP_COOLDOWN)
+
+                continue
+
+            front_confirmation = None
+
+            print("Front confirmation: 2/2")
+
+            # Automatically approach the object
+            walk_forward()
+
+            print("\nWaiting for next clap.")
+
+        # ==================================
+        # LEFT, RIGHT OR BACK SOUND
+        # ==================================
+
+        else:
+
+            front_confirmation = None
+
+            if target > 0:
+
+                print(
+                    f"Turning RIGHT "
+                    f"{abs(target):.1f} degrees"
+                )
+
+            else:
+
+                print(
+                    f"Turning LEFT "
+                    f"{abs(target):.1f} degrees"
+                )
+
+            # Keep existing working IMU controller
+            measured = nav.move(target)
+
+            print(
+                f"Measured rotation: "
+                f"{measured:.1f} degrees"
+            )
+
+            print("\nWaiting for next clap.")
+
+
+# ==========================================
+# MAIN PROGRAM
+# ==========================================
+
+if __name__ == "__main__":
+
+    nav.navigate = navigate
+
+    nav.main()
