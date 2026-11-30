@@ -196,11 +196,32 @@ try:
 
     print("Initializing PiDog...")
 
-    my_dog.do_action("stand", speed=70)
+    # Reset to sitting position
+    print("Resetting leg positions...")
+    my_dog.do_action("sit", speed=50)
+    my_dog.wait_all_done()
+    sleep(1)
+
+    # Stand on all four legs
+    print("Standing up...")
+    my_dog.do_action("stand", speed=60)
     my_dog.wait_all_done()
 
-    sleep(2)
+    # Center head
+    my_dog.head_move([[0, 0, 0]], speed=60)
 
+    # Center tail
+    my_dog.tail_move([[0]], speed=60)
+
+    my_dog.wait_all_done()
+
+    # Allow robot to stabilize
+    sleep(3)
+
+    # Confirm standing posture
+    input("Check legs are even. Press Enter to continue...")
+
+    # Calibrate IMU
     bias = calibrate_gyro()
 
     print("\n================================")
