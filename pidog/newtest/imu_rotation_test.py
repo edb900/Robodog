@@ -1,7 +1,7 @@
 from pidog.sh3001 import Sh3001
 from time import sleep, monotonic
 
-imu = Sh3001()
+imu = Sh3001(db="/tmp/pidog_imu_test.config")
 
 print("================================")
 print("     PiDog IMU Rotation Test")
