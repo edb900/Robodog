@@ -43,6 +43,9 @@ VERIFY_TIMEOUT = 10
 SETTLE_TIME = 1.5
 ULTRASONIC_INTERVAL = 0.1
 
+AUTO_RESUME = True
+POST_STOP_SETTLE_TIME = 2.0
+
 # Stationary ultrasonic filtering
 DISTANCE_SAMPLES = 5
 MIN_VALID_SAMPLES = 3
@@ -417,20 +420,20 @@ def walk_forward():
 
                     display_target_reached(distance)
 
-                    # Allow vibrations to settle
-                    sleep(SETTLE_TIME)
+                    # Allow the robot to settle
+                    sleep(POST_STOP_SETTLE_TIME)
 
                     print("\nDestination reached.")
 
-                    print(
-                        "Check that all four legs "
-                        "are stable."
-                    )
+                    if AUTO_RESUME:
 
-                    # Confirm posture before resuming
-                    input(
-                        "Press Enter to resume listening..."
-                    )
+                        print("Automatically resuming listening.")
+
+                    else:
+
+                        print("Check that all four legs are stable.")
+
+                        input("Press Enter to resume listening...")
 
                     return True
 
