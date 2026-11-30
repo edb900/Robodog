@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 
 from pidog import Pidog
@@ -207,7 +206,7 @@ def rotate_to_angle(target, bias):
                 f"{error:.1f} degrees"
             )
 
-            return True
+            return total_rotation
 
         # Prevent endless turning
         if cycle == MAX_TURN_CYCLES:
@@ -270,7 +269,7 @@ def rotate_to_angle(target, bias):
 
 
 # ==========================================
-# ACTIVE SOUND LOCALIZATION
+# SINGLE-CLAP SOUND NAVIGATION
 # ==========================================
 import sounddevice as sd
 import numpy as np
@@ -282,10 +281,7 @@ RMS_THRESHOLD = 0.05
 PEAK_THRESHOLD = 0.15
 MATCH_WINDOW = 0.25
 CLAP_COOLDOWN = 0.5
-LISTEN_TIMEOUT = 15
 FRONT_TOLERANCE = 20
-AGREEMENT = 25
-MAX_MOVES = 5
 SETTLE_TIME = 1.5
 
 
@@ -309,8 +305,8 @@ def find_mic():
     raise RuntimeError('USB microphone not found')
 
 
-def listen_pair(ears, device, rate):
-    # Fresh audio stream each time: no motor audio carried into listening.
+def listen_one(ears, device, rate):
+    # Open a fresh stream only while stationary.
     events = SimpleQueue()
     last_clap = float('-inf')
 
@@ -323,17 +319,14 @@ def listen_pair(ears, device, rate):
         peak = float(np.max(np.abs(indata)))
         if rms >= RMS_THRESHOLD and peak >= PEAK_THRESHOLD and now - last_clap >= CLAP_COOLDOWN:
             last_clap = now
-            events.put(now)
+            events.put((now, rms, peak))
 
     ears.busy_reset()
-    angles = []
-    audio = None
-    direction = None
+    audio = direction = None
     with sd.InputStream(device=device, samplerate=rate, channels=1,
                         blocksize=1024, dtype='float32', callback=callback):
-        print('READY: clap twice, about one second apart, from the same place.', flush=True)
-        deadline = monotonic() + LISTEN_TIMEOUT
-        while monotonic() < deadline:
+        print('\nREADY: clap once. Wait for READY again before clapping.', flush=True)
+        while True:
             if ears.isdetected():
                 stamp = monotonic()
                 raw = ears.read()
@@ -345,74 +338,45 @@ def listen_pair(ears, device, rate):
                 pass
             now = monotonic()
             if audio is not None and direction is not None:
-                if abs(audio - direction[0]) <= MATCH_WINDOW and now - min(audio, direction[0]) <= MATCH_WINDOW + 0.03:
+                difference = abs(audio[0] - direction[0])
+                if difference <= MATCH_WINDOW and now - min(audio[0], direction[0]) <= MATCH_WINDOW + 0.03:
                     angle = calibrated(direction[1])
-                    angles.append(angle)
-                    print(f'Clap {len(angles)}/2: raw={direction[1]}, heading={angle:.1f} deg', flush=True)
-                    audio = direction = None
-                    if len(angles) == 2:
-                        if abs(signed(angles[0] - angles[1])) > AGREEMENT:
-                            print('Angles disagree.')
-                            return None
-                        return signed(angles[0] + signed(angles[1] - angles[0]) / 2)
-            if audio is not None and now - audio > MATCH_WINDOW:
+                    print(f'VALID CLAP: RMS={audio[1]:.5f}, peak={audio[2]:.5f}')
+                    print(f'Raw angle: {direction[1]} deg; heading: {angle:.1f} deg')
+                    print(f'Sensor timing difference: {difference:.3f} s', flush=True)
+                    return angle
+            if audio is not None and now - audio[0] > MATCH_WINDOW:
+                print('USB sound detected, but no matching direction. Clap again.', flush=True)
                 audio = None
             if direction is not None and now - direction[0] > MATCH_WINDOW:
                 direction = None
             sleep(0.01)
-    print('Listening timed out; search stopped.')
-    return None
 
 
 def move(target):
     # Preserve the tested gait, speed and IMU feedback controller.
     bias = calibrate_gyro()
-    if not rotate_to_angle(target, bias):
+    measured = rotate_to_angle(target, bias)
+    if measured is False:
         raise RuntimeError('Rotation unsuccessful; stopping navigation')
     my_dog.body_stop()
     sleep(SETTLE_TIME)
+    return measured
 
 
 def navigate(ears, device, rate):
-    # First estimate, then verify from a different orientation before success.
-    estimate = listen_pair(ears, device, rate)
-    if estimate is None:
-        print('No consistent initial direction. No movement.')
-        return
-    moves = 0
-    while moves < MAX_MOVES:
-        # If already facing an apparent source, deliberately view it from the side.
-        # This avoids blindly accepting a false front reading.
-        if abs(estimate) <= FRONT_TOLERANCE:
-            move(90)
-            moves += 1
-            side = listen_pair(ears, device, rate)
-            if side is None:
-                print('Side verification failed; stopping.')
-                return
-            if abs(signed(side + 90 - estimate)) <= 35:
-                if moves >= MAX_MOVES:
-                    break
-                move(side)
-                moves += 1
-                final = listen_pair(ears, device, rate)
-                if final is not None and abs(final) <= FRONT_TOLERANCE:
-                    print('ALIGNMENT VERIFIED. No forward movement enabled.')
-                    return
-                if final is None:
-                    return
-                estimate = final
-            else:
-                print('Original estimate contradicted; using new viewpoint.')
-                estimate = side
-        else:
-            move(estimate)
-            moves += 1
-            estimate = listen_pair(ears, device, rate)
-            if estimate is None:
-                print('No consistent new estimate; stopping.')
-                return
-    print('Search limit reached; stopping.')
+    print('Single-clap navigation. Turning only; Ctrl+C to stop.')
+    while True:
+        target = listen_one(ears, device, rate)
+        # Audio stream is closed here, so motor noise cannot queue commands.
+        if abs(target) <= FRONT_TOLERANCE:
+            print('Sensor reports FRONT. No rotation. Clap again to verify.')
+            sleep(CLAP_COOLDOWN)
+            continue
+        print(f'Turning {"RIGHT" if target > 0 else "LEFT"} {abs(target):.1f} deg.')
+        measured = move(target)
+        print(f'Measured rotation: {measured:.1f} deg. Waiting for a new clap.')
+        # listen_one creates a fresh queue and resets the direction sensor.
 
 
 def main():
