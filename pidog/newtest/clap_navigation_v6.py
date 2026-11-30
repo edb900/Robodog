@@ -43,8 +43,11 @@ VERIFY_TIMEOUT = 10
 SETTLE_TIME = 1.5
 ULTRASONIC_INTERVAL = 0.1
 
+# Stationary ultrasonic filtering
 DISTANCE_SAMPLES = 5
+MIN_VALID_SAMPLES = 3
 MAX_SAMPLE_RETRIES = 3
+MAX_PARTIAL_SPREAD = 10
 
 # Temporary invalid reading handling
 MAX_INVALID_READINGS = 3
@@ -63,8 +66,13 @@ def read_distance():
 
     try:
 
+        # Use PiDog's built-in distance function.
+        # Do not access the ultrasonic hardware
+        # directly because PiDog already has
+        # a background ultrasonic thread.
+
         distance = float(
-            nav.my_dog.ultrasonic.read()
+            nav.my_dog.read_distance()
         )
 
         # Reject invalid measurements
@@ -116,26 +124,54 @@ def filtered_distance():
             [round(x, 1) for x in readings]
         )
 
-        # Require five valid measurements
-        if len(readings) < DISTANCE_SAMPLES:
+        print(
+            f"Valid readings: "
+            f"{len(readings)}/{DISTANCE_SAMPLES}"
+        )
+
+        # Require at least three valid readings
+        if len(readings) < MIN_VALID_SAMPLES:
 
             print(
-                f"Invalid readings. Retrying "
-                f"({attempt + 1}/"
+                f"Insufficient valid readings. "
+                f"Retrying ({attempt + 1}/"
                 f"{MAX_SAMPLE_RETRIES})..."
             )
 
             continue
 
-        # Calculate median distance
         result = median(readings)
+
+        spread = max(readings) - min(readings)
+
+        # If some readings are missing, accept
+        # them only when the remaining readings
+        # are consistent and safely far away.
+        if len(readings) < DISTANCE_SAMPLES:
+
+            if (
+                spread > MAX_PARTIAL_SPREAD
+                or min(readings) <= CAUTION_DISTANCE_CM
+            ):
+
+                print(
+                    "Incomplete or uncertain "
+                    "readings. Retrying..."
+                )
+
+                continue
+
+            print(
+                "Accepting consistent "
+                "partial readings."
+            )
 
         print(
             f"Filtered distance: "
             f"{result:.1f} cm"
         )
 
-        # Use the closest reading near an obstacle
+        # Use closest reading near an obstacle
         if min(readings) <= CAUTION_DISTANCE_CM:
 
             result = min(readings)
@@ -229,7 +265,7 @@ def walk_forward():
 
                 return False
 
-            # Check whether target is reached
+            # Check whether the target is reached
             # while the robot is stationary
             if distance <= STOP_DISTANCE_CM:
 
@@ -343,7 +379,9 @@ def walk_forward():
                             "Check robot posture."
                         )
 
-                    print("Retrying ultrasonic sensor...")
+                    print(
+                        "Retrying ultrasonic sensor..."
+                    )
 
                     sleep(INVALID_RETRY_DELAY)
 
@@ -355,14 +393,18 @@ def walk_forward():
 
                 if invalid_count > 0:
 
-                    print("Ultrasonic reading recovered.")
+                    print(
+                        "Ultrasonic reading recovered."
+                    )
 
                 invalid_count = 0
 
                 last_valid_distance = distance
                 last_valid_time = monotonic()
 
-                print(f"Distance: {distance:.1f} cm")
+                print(
+                    f"Distance: {distance:.1f} cm"
+                )
 
                 # ==================================
                 # STOPPING DISTANCE CHECK
@@ -370,12 +412,12 @@ def walk_forward():
 
                 if distance <= STOP_DISTANCE_CM:
 
-                    # Stop forward movement immediately
+                    # Stop forward movement
                     nav.my_dog.body_stop()
 
                     display_target_reached(distance)
 
-                    # Allow motor vibrations to settle
+                    # Allow vibrations to settle
                     sleep(SETTLE_TIME)
 
                     print("\nDestination reached.")
@@ -385,13 +427,11 @@ def walk_forward():
                         "are stable."
                     )
 
-                    # Wait for manual posture confirmation
-                    # instead of exiting the program
+                    # Confirm posture before resuming
                     input(
                         "Press Enter to resume listening..."
                     )
 
-                    # Return to navigation controller
                     return True
 
                 sleep(ULTRASONIC_INTERVAL)
@@ -414,7 +454,7 @@ def walk_forward():
 
         print("\nMaximum walking cycles reached.")
 
-        return True
+        return False
 
     finally:
 
@@ -454,6 +494,8 @@ def navigate(ears, device, rate):
         f"{STOP_DISTANCE_CM:.1f} cm"
     )
 
+    print("Built-in ultrasonic reader enabled")
+    print("Improved ultrasonic filtering enabled")
     print("Automatic obstacle stopping enabled")
     print("Temporary sensor error recovery enabled")
     print("Return-to-listening enabled")
@@ -514,7 +556,6 @@ def navigate(ears, device, rate):
 
                 print("\nApproach interrupted.")
 
-            # Clear the front confirmation
             front_confirmation = None
 
             print("\nWaiting for next clap.")

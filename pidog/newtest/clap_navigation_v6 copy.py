@@ -135,8 +135,7 @@ def filtered_distance():
             f"{result:.1f} cm"
         )
 
-        # Near the board, use the closest reading
-        # rather than relying only on the median
+        # Use the closest reading near an obstacle
         if min(readings) <= CAUTION_DISTANCE_CM:
 
             result = min(readings)
@@ -148,7 +147,6 @@ def filtered_distance():
 
         return result
 
-    # Unable to obtain reliable measurements
     return None
 
 
@@ -232,9 +230,12 @@ def walk_forward():
                 return False
 
             # Check whether target is reached
+            # while the robot is stationary
             if distance <= STOP_DISTANCE_CM:
 
                 display_target_reached(distance)
+
+                print("Destination reached.")
 
                 return True
 
@@ -312,7 +313,7 @@ def walk_forward():
                     )
 
                     # Do not continue blindly near
-                    # the obstacle
+                    # an obstacle
                     if (
                         last_valid_distance
                         <= CAUTION_DISTANCE_CM
@@ -369,16 +370,29 @@ def walk_forward():
 
                 if distance <= STOP_DISTANCE_CM:
 
+                    # Stop forward movement immediately
                     nav.my_dog.body_stop()
 
                     display_target_reached(distance)
 
-                    # An interrupted gait may leave
-                    # the robot in an unstable posture
-                    raise SystemExit(
-                        "Approach stopped during gait. "
-                        "Check posture before restarting."
+                    # Allow motor vibrations to settle
+                    sleep(SETTLE_TIME)
+
+                    print("\nDestination reached.")
+
+                    print(
+                        "Check that all four legs "
+                        "are stable."
                     )
+
+                    # Wait for manual posture confirmation
+                    # instead of exiting the program
+                    input(
+                        "Press Enter to resume listening..."
+                    )
+
+                    # Return to navigation controller
+                    return True
 
                 sleep(ULTRASONIC_INTERVAL)
 
@@ -442,6 +456,7 @@ def navigate(ears, device, rate):
 
     print("Automatic obstacle stopping enabled")
     print("Temporary sensor error recovery enabled")
+    print("Return-to-listening enabled")
     print("Press Ctrl+C to stop.")
 
     while True:
@@ -489,7 +504,18 @@ def navigate(ears, device, rate):
             print("Front confirmation: 2/2")
 
             # Automatically approach the object
-            walk_forward()
+            result = walk_forward()
+
+            if result:
+
+                print("\nApproach finished.")
+
+            else:
+
+                print("\nApproach interrupted.")
+
+            # Clear the front confirmation
+            front_confirmation = None
 
             print("\nWaiting for next clap.")
 
