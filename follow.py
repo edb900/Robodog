@@ -161,7 +161,7 @@ class Camera:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--camera', default='/dev/video8')
+    p.add_argument('--camera', default='/dev/video0')
     p.add_argument('--model', default='yolo11n.pt')
     p.add_argument('--imgsz', type=int, default=320)
     p.add_argument('--conf', type=float, default=0.5)
