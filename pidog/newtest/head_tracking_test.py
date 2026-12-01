@@ -62,19 +62,18 @@ HEAD_ROLL = 0
 YAW_SIGN = -1
 PITCH_SIGN = -1
 
-# Faster proportional feedback
-KP_YAW = 10.0
-KP_PITCH = 8.0
+# Balanced proportional feedback
+KP_YAW = 7.0
+KP_PITCH = 6.0
 
-# Larger corrections per update
-MAX_YAW_STEP = 6.0
-MAX_PITCH_STEP = 5.0
+# Reduce overshooting
+MAX_YAW_STEP = 4.0
+MAX_PITCH_STEP = 3.0
 
-# Faster servo updates
-SERVO_UPDATE_INTERVAL = 0.10
+SERVO_UPDATE_INTERVAL = 0.15
 
-# Respond faster to new face positions
-SMOOTHING_FACTOR = 0.75
+# Smooth camera measurement fluctuations
+SMOOTHING_FACTOR = 0.60
 
 REQUIRED_CONFIRMATIONS = 2
 
