@@ -85,19 +85,27 @@ COMMANDS = {
 
     "shake": "SHAKE",
     "shake paw": "SHAKE",
+    "shake hand": "SHAKE",
+    "shake hands": "SHAKE",
+    "shake my hand": "SHAKE",
 
     "good boy": "WAG_TAIL",
     "wag tail": "WAG_TAIL",
+    "wag your tail": "WAG_TAIL",
 
     "bark": "BARK",
 
     "stay": "STAY",
+    "stay here": "STAY",
+
     "stop": "STOP",
+    "stop moving": "STOP",
 
     "turn left": "TURN_LEFT",
     "turn right": "TURN_RIGHT",
 
-    "come here": "COME_HERE"
+    "come here": "COME_HERE",
+    "come to me": "COME_HERE"
 
 }
 
