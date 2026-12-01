@@ -49,7 +49,7 @@ CLOSE_PERSON_SIZE = 0.85
 # 3. HEAD SERVO CONFIGURATION
 # ==========================================
 
-HEAD_SPEED = 35
+HEAD_SPEED = 65
 
 MIN_YAW = -35
 MAX_YAW = 35
@@ -59,25 +59,25 @@ MAX_PITCH = 20
 
 HEAD_ROLL = 0
 
-# Change these signs if movement is reversed
 YAW_SIGN = -1
 PITCH_SIGN = -1
 
-# Proportional controller gains
-KP_YAW = 6.0
-KP_PITCH = 5.0
+# Faster proportional feedback
+KP_YAW = 10.0
+KP_PITCH = 8.0
 
-# Maximum movement per update
-MAX_YAW_STEP = 3.0
-MAX_PITCH_STEP = 2.5
+# Larger corrections per update
+MAX_YAW_STEP = 6.0
+MAX_PITCH_STEP = 5.0
 
-SERVO_UPDATE_INTERVAL = 0.20
+# Faster servo updates
+SERVO_UPDATE_INTERVAL = 0.10
 
-SMOOTHING_FACTOR = 0.55
+# Respond faster to new face positions
+SMOOTHING_FACTOR = 0.75
 
-REQUIRED_CONFIRMATIONS = 3
+REQUIRED_CONFIRMATIONS = 2
 
-# Allow temporary tracking ID interruptions
 TARGET_LOST_TIMEOUT = 0.5
 
 
