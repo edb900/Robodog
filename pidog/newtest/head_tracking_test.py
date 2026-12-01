@@ -32,20 +32,17 @@ KEYPOINT_CONFIDENCE = 0.50
 # 2. CAMERA CALIBRATION
 # ==========================================
 
-# Your previously tested horizontal offset.
 CENTER_OFFSET_X = 0.16
+CENTER_OFFSET_Y = 0.00
 
-CENTER_OFFSET_Y = 0.0
+# Smaller adaptive center region
+MIN_TOLERANCE = 0.04
+MAX_TOLERANCE = 0.10
 
-# Adaptive horizontal center tolerance.
-MIN_TOLERANCE = 0.08
-MAX_TOLERANCE = 0.25
+VERTICAL_TOLERANCE = 0.06
 
 FAR_PERSON_SIZE = 0.25
 CLOSE_PERSON_SIZE = 0.85
-
-# Vertical center tolerance.
-VERTICAL_TOLERANCE = 0.10
 
 
 # ==========================================
@@ -54,7 +51,6 @@ VERTICAL_TOLERANCE = 0.10
 
 HEAD_SPEED = 35
 
-# Conservative initial servo angle limits.
 MIN_YAW = -35
 MAX_YAW = 35
 
@@ -63,26 +59,26 @@ MAX_PITCH = 20
 
 HEAD_ROLL = 0
 
-# Reverse these signs if a servo moves
-# in the wrong direction.
+# Change these signs if movement is reversed
 YAW_SIGN = -1
 PITCH_SIGN = 1
 
-# Proportional feedback gains.
+# Proportional controller gains
 KP_YAW = 6.0
 KP_PITCH = 5.0
 
-# Maximum correction per update.
+# Maximum movement per update
 MAX_YAW_STEP = 3.0
 MAX_PITCH_STEP = 2.5
 
-# Limit how often servo commands are issued.
 SERVO_UPDATE_INTERVAL = 0.20
 
-# Smooth detected face positions.
 SMOOTHING_FACTOR = 0.55
 
 REQUIRED_CONFIRMATIONS = 3
+
+# Allow temporary tracking ID interruptions
+TARGET_LOST_TIMEOUT = 0.5
 
 
 # ==========================================
@@ -111,7 +107,7 @@ tracking_enabled = False
 
 
 # ==========================================
-# 6. LIMIT A VALUE
+# 6. LIMIT VALUES
 # ==========================================
 
 def clamp(value, minimum, maximum):
@@ -138,9 +134,8 @@ def initialize_robot():
 
     my_dog.body_stop()
 
-    # Do not execute any walking or
-    # standing actions during this test.
-    # PiDog remains in its initialized posture.
+    # Initialize neutral head position.
+    # No explicit leg movement commands.
 
     my_dog.head_move(
         [[0, 0, 0]],
@@ -151,17 +146,16 @@ def initialize_robot():
     my_dog.wait_all_done()
 
     print("Head controller initialized.")
-
-    print("Leg movement disabled in this test.")
+    print("Leg navigation disabled.")
 
     input(
-        "Check head clearance and robot stability. "
+        "Check robot stability and head clearance. "
         "Press Enter to continue..."
     )
 
 
 # ==========================================
-# 8. MOVE ROBOT HEAD
+# 8. MOVE HEAD
 # ==========================================
 
 def move_head(yaw, pitch):
@@ -169,44 +163,36 @@ def move_head(yaw, pitch):
     global current_yaw
     global current_pitch
 
-    yaw = clamp(
-        yaw,
-        MIN_YAW,
-        MAX_YAW
+    yaw = float(
+        clamp(yaw, MIN_YAW, MAX_YAW)
     )
 
-    pitch = clamp(
-        pitch,
-        MIN_PITCH,
-        MAX_PITCH
+    pitch = float(
+        clamp(pitch, MIN_PITCH, MAX_PITCH)
     )
 
     if ENABLE_HEAD_MOVEMENT:
 
-        # Avoid accumulating servo commands.
-        if not my_dog.is_head_done():
+        # Prevent movement commands from
+        # accumulating in the servo queue.
 
+        if not my_dog.is_head_done():
             return False
 
         my_dog.head_move(
-
             [[yaw, HEAD_ROLL, pitch]],
-
             immediately=False,
-
             speed=HEAD_SPEED
-
         )
 
     current_yaw = yaw
-
     current_pitch = pitch
 
     return True
 
 
 # ==========================================
-# 9. RESET HEAD POSITION
+# 9. RESET HEAD
 # ==========================================
 
 def reset_head():
@@ -219,19 +205,14 @@ def reset_head():
         my_dog.head_stop()
 
         my_dog.head_move(
-
             [[0, 0, 0]],
-
             immediately=True,
-
             speed=HEAD_SPEED
-
         )
 
         my_dog.wait_head_done()
 
     current_yaw = 0.0
-
     current_pitch = 0.0
 
     print("Head returned to neutral.")
@@ -263,6 +244,9 @@ def valid_keypoint(points, confidence, index):
     if not np.isfinite(y):
         return False
 
+    if not np.isfinite(confidence[index]):
+        return False
+
     if x <= 0 or y <= 0:
         return False
 
@@ -275,55 +259,43 @@ def valid_keypoint(points, confidence, index):
 
 def get_head_position(points, confidence):
 
-    # First priority: center between both eyes.
+    # Priority 1: midpoint between eyes
 
     if (
-
         valid_keypoint(
             points, confidence, LEFT_EYE
         )
-
         and valid_keypoint(
             points, confidence, RIGHT_EYE
         )
-
     ):
 
         position = (
-
             points[LEFT_EYE]
-
             + points[RIGHT_EYE]
-
         ) / 2
 
         return position, "EYES"
 
-    # Second priority: midpoint between ears.
+    # Priority 2: midpoint between ears
 
     if (
-
         valid_keypoint(
             points, confidence, LEFT_EAR
         )
-
         and valid_keypoint(
             points, confidence, RIGHT_EAR
         )
-
     ):
 
         position = (
-
             points[LEFT_EAR]
-
             + points[RIGHT_EAR]
-
         ) / 2
 
         return position, "EARS"
 
-    # Third priority: nose.
+    # Priority 3: nose
 
     if valid_keypoint(
         points, confidence, NOSE
@@ -331,14 +303,11 @@ def get_head_position(points, confidence):
 
         return points[NOSE], "NOSE"
 
-    # Do not move the head using an
-    # unreliable face position.
-
     return None, "FACE NOT VISIBLE"
 
 
 # ==========================================
-# 12. ADAPTIVE CENTER TOLERANCE
+# 12. ADAPTIVE ALIGNMENT TOLERANCE
 # ==========================================
 
 def calculate_tolerance(box, width, height):
@@ -350,33 +319,24 @@ def calculate_tolerance(box, width, height):
     person_height = max(1, y2 - y1)
 
     size_ratio = max(
-
         person_width / width,
-
         person_height / height
-
     )
 
     proximity = clamp(
-
         (size_ratio - FAR_PERSON_SIZE)
-
         / (CLOSE_PERSON_SIZE - FAR_PERSON_SIZE),
-
         0.0,
-
         1.0
-
     )
 
+    # Close person = narrow center region.
+    # Far person = slightly wider region.
+
     tolerance = (
-
         MAX_TOLERANCE
-
         - proximity
-
         * (MAX_TOLERANCE - MIN_TOLERANCE)
-
     )
 
     return tolerance
@@ -386,98 +346,79 @@ def calculate_tolerance(box, width, height):
 # 13. PROPORTIONAL HEAD CONTROLLER
 # ==========================================
 
-def update_head(error_x, error_y, deadband_x, deadband_y):
+def update_head(
+    error_x,
+    error_y,
+    deadband_x,
+    deadband_y
+):
 
     yaw_change = 0.0
-
     pitch_change = 0.0
 
-    # Horizontal correction.
+    # Horizontal correction
+
     if abs(error_x) > deadband_x:
 
         yaw_change = (
-
             YAW_SIGN
-
             * KP_YAW
-
             * error_x
-
         )
 
         yaw_change = clamp(
-
             yaw_change,
-
             -MAX_YAW_STEP,
-
             MAX_YAW_STEP
-
         )
 
-    # Vertical correction.
+    # Vertical correction
+
     if abs(error_y) > deadband_y:
 
         pitch_change = (
-
             PITCH_SIGN
-
             * KP_PITCH
-
             * error_y
-
         )
 
         pitch_change = clamp(
-
             pitch_change,
-
             -MAX_PITCH_STEP,
-
             MAX_PITCH_STEP
-
         )
+
+    # Hold when face is centered
 
     if yaw_change == 0 and pitch_change == 0:
 
         return "CENTERED - HOLDING"
 
     target_yaw = clamp(
-
         current_yaw + yaw_change,
-
         MIN_YAW,
-
         MAX_YAW
-
     )
 
     target_pitch = clamp(
-
         current_pitch + pitch_change,
-
         MIN_PITCH,
-
         MAX_PITCH
-
     )
 
+    # Do not repeatedly command movement
+    # beyond the configured servo limits.
+
     if (
-
         abs(target_yaw - current_yaw) < 0.1
-
         and abs(target_pitch - current_pitch) < 0.1
-
     ):
 
         return "SERVO LIMIT - HOLDING"
 
     moved = move_head(
-
         target_yaw,
-
         target_pitch
-
     )
 
     if not moved:
@@ -488,50 +429,133 @@ def update_head(error_x, error_y, deadband_x, deadband_y):
 
 
 # ==========================================
-# 14. DRAW TEXT
+# 14. DRAW READABLE TEXT
 # ==========================================
 
-def draw_text(frame, text, position):
+def draw_text(
+    frame,
+    text,
+    position,
+    color=(0, 255, 255)
+):
 
     cv.putText(
-
         frame,
-
         text,
-
         position,
-
         cv.FONT_HERSHEY_SIMPLEX,
-
         0.50,
-
         (0, 0, 0),
-
-        4
-
+        3
     )
 
     cv.putText(
-
         frame,
-
         text,
-
         position,
-
         cv.FONT_HERSHEY_SIMPLEX,
-
         0.50,
-
-        (0, 255, 255),
-
+        color,
         1
-
     )
 
 
 # ==========================================
-# 15. MAIN PROGRAM
+# 15. DETECT PEOPLE AND FACES
+# ==========================================
+
+def detect_people(model, frame):
+
+    results = model.track(
+        frame,
+        persist=True,
+        classes=[0],
+        conf=MIN_CONFIDENCE,
+        imgsz=IMAGE_SIZE,
+        device="cpu",
+        verbose=False
+    )
+
+    people = []
+
+    for result in results:
+
+        if result.boxes is None:
+            continue
+
+        points = None
+        confidence = None
+
+        if result.keypoints is not None:
+
+            points = (
+                result.keypoints.xy
+                .cpu()
+                .numpy()
+            )
+
+            if result.keypoints.conf is not None:
+
+                confidence = (
+                    result.keypoints.conf
+                    .cpu()
+                    .numpy()
+                )
+
+        for index, box in enumerate(result.boxes):
+
+            x1, y1, x2, y2 = map(
+                int,
+                box.xyxy[0]
+            )
+
+            track_id = None
+
+            if box.id is not None:
+
+                track_id = int(box.id[0])
+
+            person_points = None
+            person_confidence = None
+
+            if (
+                points is not None
+                and index < len(points)
+            ):
+
+                person_points = points[index]
+
+            if (
+                confidence is not None
+                and index < len(confidence)
+            ):
+
+                person_confidence = confidence[index]
+
+            position, source = get_head_position(
+                person_points,
+                person_confidence
+            )
+
+            people.append({
+
+                "id": track_id,
+
+                "box": (x1, y1, x2, y2),
+
+                "confidence": float(box.conf[0]),
+
+                "position": position,
+
+                "source": source
+
+            })
+
+    return people
+
+
+# ==========================================
+# 16. MAIN PROGRAM
 # ==========================================
 
 def main():
@@ -545,7 +569,7 @@ def main():
     global PITCH_SIGN
 
     print("================================")
-    print("     PIDOG HEAD TRACKING TEST")
+    print("    PIDOG HEAD TRACKING V2")
     print("================================")
 
     print("Loading YOLO Pose model...")
@@ -554,12 +578,13 @@ def main():
 
     print("Model loaded.")
 
+    # ======================================
+    # INITIALIZE CAMERA
+    # ======================================
+
     cap = cv.VideoCapture(
-
         CAMERA_DEVICE,
-
         cv.CAP_V4L2
-
     )
 
     if not cap.isOpened():
@@ -571,33 +596,27 @@ def main():
         return
 
     cap.set(
-
         cv.CAP_PROP_FRAME_WIDTH,
-
         FRAME_WIDTH
-
     )
 
     cap.set(
-
         cv.CAP_PROP_FRAME_HEIGHT,
-
         FRAME_HEIGHT
-
     )
 
-    # Request a small camera buffer.
-    # Some camera drivers may ignore this.
     cap.set(
         cv.CAP_PROP_BUFFERSIZE,
         1
     )
 
-    frame_count = 0
-
-    start_time = time.monotonic()
+    # ======================================
+    # TRACKING VARIABLES
+    # ======================================
 
     target_id = None
+
+    has_target = False
 
     smoothed_position = None
 
@@ -605,9 +624,15 @@ def main():
 
     confirmation_count = 0
 
+    last_target_seen = 0.0
+
     last_servo_update = 0.0
 
     last_print = 0.0
+
+    frame_count = 0
+
+    start_time = time.monotonic()
 
     action = "TRACKING PAUSED"
 
@@ -621,18 +646,18 @@ def main():
 
             print("Simulation mode: motors disabled.")
 
+        start_time = time.monotonic()
+
         print("\nKeyboard controls:")
 
         print("T - Enable/pause automatic tracking")
-        print("J - Test negative yaw")
-        print("L - Test positive yaw")
-        print("I - Test positive pitch")
-        print("K - Test negative pitch")
+        print("J/L - Manual yaw")
+        print("I/K - Manual pitch")
         print("X - Reverse yaw direction")
         print("Y - Reverse pitch direction")
         print("A/D - Adjust horizontal center")
         print("W/S - Adjust vertical center")
-        print("R - Reset head to neutral")
+        print("R - Reset head")
         print("Q - Quit")
 
         print("\nAutomatic tracking starts PAUSED.")
@@ -640,14 +665,14 @@ def main():
         while True:
 
             # ==================================
-            # CAPTURE CAMERA IMAGE
+            # CAPTURE CAMERA FRAME
             # ==================================
 
             ret, frame = cap.read()
 
             if not ret:
 
-                print("Camera frame unavailable.")
+                print("ERROR: Camera frame lost.")
 
                 break
 
@@ -656,160 +681,48 @@ def main():
             height, width = frame.shape[:2]
 
             center_x = (
-
                 width / 2
-
                 + width * CENTER_OFFSET_X
-
             )
 
             center_y = (
-
                 height / 2
-
                 + height * CENTER_OFFSET_Y
-
             )
 
             # ==================================
-            # YOLO POSE TRACKING
+            # DETECT PEOPLE
             # ==================================
 
-            results = model.track(
-
-                frame,
-
-                persist=True,
-
-                classes=[0],
-
-                conf=MIN_CONFIDENCE,
-
-                imgsz=IMAGE_SIZE,
-
-                device="cpu",
-
-                verbose=False
-
+            people = detect_people(
+                model,
+                frame
             )
 
-            people = []
+            now = time.monotonic()
 
-            for result in results:
+            # Only use people with valid
+            # facial keypoints.
 
-                if result.boxes is None:
+            valid_people = [
 
-                    continue
+                person
 
-                points = None
+                for person in people
 
-                confidence = None
+                if person["position"] is not None
 
-                if result.keypoints is not None:
-
-                    points = (
-
-                        result.keypoints.xy
-
-                        .cpu()
-
-                        .numpy()
-
-                    )
-
-                    if result.keypoints.conf is not None:
-
-                        confidence = (
-
-                            result.keypoints.conf
-
-                            .cpu()
-
-                            .numpy()
-
-                        )
-
-                for index, box in enumerate(
-                    result.boxes
-                ):
-
-                    x1, y1, x2, y2 = map(
-
-                        int,
-
-                        box.xyxy[0]
-
-                    )
-
-                    track_id = None
-
-                    if box.id is not None:
-
-                        track_id = int(box.id[0])
-
-                    person_points = None
-
-                    person_confidence = None
-
-                    if (
-
-                        points is not None
-
-                        and index < len(points)
-
-                    ):
-
-                        person_points = points[index]
-
-                    if (
-
-                        confidence is not None
-
-                        and index < len(confidence)
-
-                    ):
-
-                        person_confidence = (
-                            confidence[index]
-                        )
-
-                    position, source = (
-
-                        get_head_position(
-
-                            person_points,
-
-                            person_confidence
-
-                        )
-
-                    )
-
-                    people.append({
-
-                        "id": track_id,
-
-                        "box": (x1, y1, x2, y2),
-
-                        "confidence": float(
-                            box.conf[0]
-                        ),
-
-                        "position": position,
-
-                        "source": source
-
-                    })
+            ]
 
             # ==================================
-            # SELECT TRACKING TARGET
+            # FIND EXISTING TRACKING TARGET
             # ==================================
 
             target = None
 
-            if target_id is not None:
+            if has_target and target_id is not None:
 
-                for person in people:
+                for person in valid_people:
 
                     if person["id"] == target_id:
 
@@ -817,64 +730,96 @@ def main():
 
                         break
 
-            # Initially acquire a single visible
-            # person with a valid tracking ID.
+            # If the tracker temporarily does not
+            # provide an ID, support single-person
+            # tracking using valid face keypoints.
 
             if (
-
-                target is None
-
+                has_target
                 and target_id is None
-
                 and len(people) == 1
-
+                and len(valid_people) == 1
             ):
 
-                candidate = people[0]
+                target = valid_people[0]
 
-                if (
-
-                    candidate["id"] is not None
-
-                    and candidate["position"] is not None
-
-                ):
-
-                    target = candidate
-
-                    target_id = candidate["id"]
-
-                    print(
-                        f"Target acquired: {target_id}"
-                    )
+                target_id = target["id"]
 
             # ==================================
-            # INITIALIZE FRAME VARIABLES
+            # AUTOMATIC TARGET REACQUISITION
+            # ==================================
+
+            if target is None:
+
+                time_since_seen = (
+                    now - last_target_seen
+                )
+
+                # Wait briefly for the original
+                # tracking ID before releasing it.
+
+                if (
+                    not has_target
+                    or time_since_seen
+                    >= TARGET_LOST_TIMEOUT
+                ):
+
+                    has_target = False
+
+                    target_id = None
+
+                    # Automatically acquire a target
+                    # only when exactly one person
+                    # is visible.
+
+                    if (
+                        len(people) == 1
+                        and len(valid_people) == 1
+                    ):
+
+                        target = valid_people[0]
+
+                        target_id = target["id"]
+
+                        has_target = True
+
+                        smoothed_position = None
+
+                        previous_source = None
+
+                        confirmation_count = 0
+
+                        print(
+                            f"Target acquired: {target_id}"
+                        )
+
+            # ==================================
+            # INITIALIZE FRAME VALUES
             # ==================================
 
             error_x = 0.0
-
             error_y = 0.0
 
             tolerance = MAX_TOLERANCE
 
             source = "NONE"
 
+            raw_position = None
+
             # ==================================
             # PROCESS FACE POSITION
             # ==================================
 
-            if (
+            if target is not None:
 
-                target is not None
-
-                and target["position"] is not None
-
-            ):
+                last_target_seen = now
 
                 raw_position = target["position"]
 
                 source = target["source"]
+
+                # Reset smoothing when switching
+                # between different facial landmarks.
 
                 if source != previous_source:
 
@@ -884,12 +829,12 @@ def main():
 
                     previous_source = source
 
+                # Smooth face coordinates.
+
                 if smoothed_position is None:
 
                     smoothed_position = (
-
                         raw_position.astype(float)
-
                     )
 
                 else:
@@ -897,50 +842,39 @@ def main():
                     smoothed_position = (
 
                         SMOOTHING_FACTOR
-
                         * raw_position
 
                         + (1 - SMOOTHING_FACTOR)
-
                         * smoothed_position
 
                     )
 
-                confirmation_count += 1
-
-                tolerance = calculate_tolerance(
-
-                    target["box"],
-
-                    width,
-
-                    height
-
+                confirmation_count = min(
+                    confirmation_count + 1,
+                    REQUIRED_CONFIRMATIONS
                 )
 
-                # Normalize horizontal and vertical
-                # errors relative to frame dimensions.
+                # Calculate adaptive center region.
+
+                tolerance = calculate_tolerance(
+                    target["box"],
+                    width,
+                    height
+                )
+
+                # Horizontal and vertical errors.
 
                 error_x = (
-
                     smoothed_position[0] - center_x
-
                 ) / (width / 2)
 
                 error_y = (
-
                     smoothed_position[1] - center_y
-
                 ) / (height / 2)
-
-                # Convert frame percentage to
-                # normalized error deadbands.
 
                 deadband_x = 2 * tolerance
 
                 deadband_y = 2 * VERTICAL_TOLERANCE
-
-                now = time.monotonic()
 
                 # ==============================
                 # AUTOMATIC HEAD MOVEMENT
@@ -951,41 +885,31 @@ def main():
                     action = "TRACKING PAUSED"
 
                 elif (
-
                     confirmation_count
-
                     < REQUIRED_CONFIRMATIONS
-
                 ):
 
                     action = "CONFIRMING TARGET"
 
                 elif (
-
                     now - last_servo_update
-
                     >= SERVO_UPDATE_INTERVAL
-
                 ):
 
                     action = update_head(
-
                         error_x,
-
                         error_y,
-
                         deadband_x,
-
                         deadband_y
-
                     )
 
                     last_servo_update = now
 
-            else:
+            # ==================================
+            # HANDLE TEMPORARY TARGET LOSS
+            # ==================================
 
-                # No new servo movement when
-                # the target face is unavailable.
+            else:
 
                 smoothed_position = None
 
@@ -993,262 +917,218 @@ def main():
 
                 previous_source = None
 
-                if target_id is not None:
+                # IMPORTANT:
+                # Do not disable tracking_enabled.
+                # Hold the head and automatically
+                # recover when the face reappears.
 
-                    action = "TARGET LOST - HOLD"
+                if not tracking_enabled:
 
-                    # Require explicit reacquisition
-                    # instead of following a stranger.
+                    action = "TRACKING PAUSED"
 
-                    tracking_enabled = False
+                elif len(people) > 1:
+
+                    action = "MULTIPLE PEOPLE - HOLD"
+
+                elif len(people) == 1:
+
+                    action = "REACQUIRING - HOLD HEAD"
 
                 else:
 
-                    action = "WAITING FOR ONE PERSON"
+                    action = "NO PERSON - HOLD HEAD"
 
             # ==================================
-            # DRAW CENTER REGION
+            # CALCULATE ALIGNMENT REGION
             # ==================================
 
             left_boundary = int(
-
                 clamp(
-
                     center_x - width * tolerance,
-
                     0,
-
                     width - 1
-
                 )
-
             )
 
             right_boundary = int(
-
                 clamp(
-
                     center_x + width * tolerance,
-
                     0,
-
                     width - 1
-
                 )
-
             )
 
             upper_boundary = int(
-
                 clamp(
-
                     center_y
-
                     - height * VERTICAL_TOLERANCE,
-
                     0,
-
                     height - 1
-
                 )
-
             )
 
             lower_boundary = int(
-
                 clamp(
-
                     center_y
-
                     + height * VERTICAL_TOLERANCE,
-
                     0,
-
                     height - 1
-
                 )
-
             )
+
+            # ==================================
+            # DRAW ALIGNMENT REGION
+            # ==================================
 
             overlay = frame.copy()
 
             cv.rectangle(
-
                 overlay,
-
                 (left_boundary, upper_boundary),
-
                 (right_boundary, lower_boundary),
-
                 (0, 255, 0),
-
                 -1
-
             )
 
             frame = cv.addWeighted(
-
                 overlay,
-
                 0.12,
-
                 frame,
-
                 0.88,
-
                 0
-
             )
 
             cv.rectangle(
-
                 frame,
-
                 (left_boundary, upper_boundary),
-
                 (right_boundary, lower_boundary),
-
                 (255, 0, 0),
-
                 2
-
             )
 
-            # Horizontal alignment axis.
+            # Horizontal crosshair
 
             cv.line(
-
                 frame,
-
                 (0, int(center_y)),
-
                 (width - 1, int(center_y)),
-
                 (0, 255, 255),
-
                 1
-
             )
 
-            # Vertical alignment axis.
+            # Vertical crosshair
 
             cv.line(
-
                 frame,
-
                 (int(center_x), 0),
-
                 (int(center_x), height - 1),
-
                 (0, 255, 255),
-
                 1
-
             )
 
             # ==================================
-            # DRAW DETECTED PEOPLE
+            # DRAW PERSON DETECTIONS
             # ==================================
 
             for person in people:
 
                 x1, y1, x2, y2 = person["box"]
 
-                color = (
+                if person is target:
 
-                    (0, 255, 0)
+                    color = (0, 255, 0)
 
-                    if person is target
+                    label = (
+                        f"Target {person['id']} "
+                        f"{person['confidence']:.2f}"
+                    )
 
-                    else (0, 165, 255)
+                else:
 
-                )
+                    color = (0, 165, 255)
+
+                    label = (
+                        f"Person {person['id']} "
+                        f"{person['confidence']:.2f}"
+                    )
 
                 cv.rectangle(
-
                     frame,
-
                     (x1, y1),
-
                     (x2, y2),
-
                     color,
-
                     2
-
-                )
-
-                label = (
-
-                    f"Person {person['id']} "
-
-                    f"{person['confidence']:.2f}"
-
                 )
 
                 draw_text(
-
                     frame,
-
                     label,
-
-                    (x1, max(y1 - 10, 20))
-
+                    (x1, max(y1 - 10, 20)),
+                    color
                 )
 
             # ==================================
-            # DRAW TRACKED FACE
+            # DRAW RAW FACE POSITION
+            # ==================================
+
+            if raw_position is not None:
+
+                raw_x, raw_y = map(
+                    int,
+                    raw_position
+                )
+
+                cv.circle(
+                    frame,
+                    (raw_x, raw_y),
+                    5,
+                    (0, 0, 255),
+                    -1
+                )
+
+            # ==================================
+            # DRAW SMOOTHED FACE POSITION
             # ==================================
 
             if smoothed_position is not None:
 
-                tx, ty = map(
-
+                target_x, target_y = map(
                     int,
-
                     smoothed_position
-
                 )
 
                 cv.circle(
-
                     frame,
-
-                    (tx, ty),
-
-                    7,
-
-                    (0, 0, 255),
-
-                    -1
-
+                    (target_x, target_y),
+                    8,
+                    (255, 255, 0),
+                    2
                 )
 
                 cv.line(
-
                     frame,
-
                     (int(center_x), int(center_y)),
-
-                    (tx, ty),
-
+                    (target_x, target_y),
                     (255, 255, 0),
-
                     2
-
                 )
 
             # ==================================
-            # DISPLAY INFORMATION
+            # CALCULATE FPS
             # ==================================
 
             elapsed = (
-
                 time.monotonic() - start_time
-
             )
 
-            fps = frame_count / max(elapsed, 0.001)
+            fps = frame_count / max(
+                elapsed,
+                0.001
+            )
+
+            # ==================================
+            # DISPLAY SYSTEM INFORMATION
+            # ==================================
 
             display_lines = [
 
@@ -1272,65 +1152,93 @@ def main():
 
                 f"Offset X: {CENTER_OFFSET_X:.2f}",
 
-                f"Offset Y: {CENTER_OFFSET_Y:.2f}"
+                f"Offset Y: {CENTER_OFFSET_Y:.2f}",
+
+                f"Tolerance: {tolerance * 100:.1f}%"
 
             ]
 
+            # Dark information panel for readability.
+
+            info_overlay = frame.copy()
+
+            cv.rectangle(
+                info_overlay,
+                (0, 0),
+                (210, 255),
+                (0, 0, 0),
+                -1
+            )
+
+            frame = cv.addWeighted(
+                info_overlay,
+                0.35,
+                frame,
+                0.65,
+                0
+            )
+
             for index, text in enumerate(
-
                 display_lines
-
             ):
 
                 draw_text(
-
                     frame,
-
                     text,
-
-                    (10, 22 + index * 20)
-
+                    (10, 20 + index * 20)
                 )
 
+            # ==================================
+            # DISPLAY ACTION STATUS
+            # ==================================
+
+            if action.startswith("CENTERED"):
+
+                action_color = (0, 255, 0)
+
+            elif action == "TRACKING FACE":
+
+                action_color = (0, 255, 0)
+
+            elif action == "TRACKING PAUSED":
+
+                action_color = (0, 165, 255)
+
+            else:
+
+                action_color = (0, 255, 255)
+
             cv.rectangle(
-
                 frame,
-
                 (0, height - 40),
-
                 (width - 1, height - 1),
-
                 (0, 0, 0),
-
                 -1
-
             )
 
             cv.putText(
-
                 frame,
-
                 action,
-
                 (10, height - 13),
-
                 cv.FONT_HERSHEY_SIMPLEX,
-
                 0.65,
-
-                (0, 255, 0),
-
+                action_color,
                 2
-
             )
 
-            now = time.monotonic()
+            # ==================================
+            # TERMINAL OUTPUT
+            # ==================================
 
             if now - last_print >= 0.5:
 
                 print(
 
+                    f"Tracking: {tracking_enabled} | "
+
                     f"Target: {target_id} | "
+
+                    f"Source: {source} | "
 
                     f"Yaw: {current_yaw:.1f} | "
 
@@ -1353,11 +1261,8 @@ def main():
             # ==================================
 
             cv.imshow(
-
-                "PiDog Head Tracking",
-
+                "PiDog Head Tracking V2",
                 frame
-
             )
 
             # ==================================
@@ -1366,162 +1271,189 @@ def main():
 
             key = cv.waitKey(1) & 0xFF
 
+            reset_tracking = False
+
+            # Quit
+
             if key == ord("q"):
 
                 break
 
+            # Enable or pause tracking
+
             elif key == ord("t"):
+
+                tracking_enabled = (
+                    not tracking_enabled
+                )
+
+                reset_tracking = True
 
                 if tracking_enabled:
 
-                    tracking_enabled = False
+                    print(
+                        "\nAutomatic tracking enabled."
+                    )
+
+                else:
 
                     if ENABLE_HEAD_MOVEMENT:
 
                         my_dog.head_stop()
 
-                    print("Tracking paused.")
+                    print(
+                        "\nAutomatic tracking paused."
+                    )
 
-                else:
+            # Manual negative yaw
 
-                    # Clear old target and reacquire.
-                    target_id = None
-
-                    smoothed_position = None
-
-                    confirmation_count = 0
-
-                    previous_source = None
-
-                    tracking_enabled = True
-
-                    print("Tracking enabled.")
-
-            # Manual yaw tests.
             elif key == ord("j"):
 
                 tracking_enabled = False
 
                 move_head(
-
                     current_yaw - 5,
-
                     current_pitch
-
                 )
+
+                reset_tracking = True
+
+            # Manual positive yaw
 
             elif key == ord("l"):
 
                 tracking_enabled = False
 
                 move_head(
-
                     current_yaw + 5,
-
                     current_pitch
-
                 )
 
-            # Manual pitch tests.
+                reset_tracking = True
+
+            # Manual positive pitch
+
             elif key == ord("i"):
 
                 tracking_enabled = False
 
                 move_head(
-
                     current_yaw,
-
                     current_pitch + 5
-
                 )
+
+                reset_tracking = True
+
+            # Manual negative pitch
 
             elif key == ord("k"):
 
                 tracking_enabled = False
 
                 move_head(
-
                     current_yaw,
-
                     current_pitch - 5
-
                 )
 
-            # Reverse yaw sign.
+                reset_tracking = True
+
+            # Reverse yaw direction
+
             elif key == ord("x"):
 
                 tracking_enabled = False
 
                 YAW_SIGN *= -1
 
+                reset_tracking = True
+
                 print(f"YAW_SIGN = {YAW_SIGN}")
 
-            # Reverse pitch sign.
+            # Reverse pitch direction
+
             elif key == ord("y"):
 
                 tracking_enabled = False
 
                 PITCH_SIGN *= -1
 
+                reset_tracking = True
+
                 print(f"PITCH_SIGN = {PITCH_SIGN}")
 
-            # Horizontal center calibration.
+            # Shift camera center left
+
             elif key == ord("a"):
 
                 tracking_enabled = False
 
                 CENTER_OFFSET_X = clamp(
-
                     CENTER_OFFSET_X - 0.01,
-
                     -0.25,
-
                     0.25
-
                 )
+
+                reset_tracking = True
+
+                print(
+                    f"Offset X: {CENTER_OFFSET_X:.2f}"
+                )
+
+            # Shift camera center right
 
             elif key == ord("d"):
 
                 tracking_enabled = False
 
                 CENTER_OFFSET_X = clamp(
-
                     CENTER_OFFSET_X + 0.01,
-
                     -0.25,
-
                     0.25
-
                 )
 
-            # Vertical center calibration.
+                reset_tracking = True
+
+                print(
+                    f"Offset X: {CENTER_OFFSET_X:.2f}"
+                )
+
+            # Shift camera center upward
+
             elif key == ord("w"):
 
                 tracking_enabled = False
 
                 CENTER_OFFSET_Y = clamp(
-
                     CENTER_OFFSET_Y - 0.01,
-
                     -0.25,
-
                     0.25
-
                 )
+
+                reset_tracking = True
+
+                print(
+                    f"Offset Y: {CENTER_OFFSET_Y:.2f}"
+                )
+
+            # Shift camera center downward
 
             elif key == ord("s"):
 
                 tracking_enabled = False
 
                 CENTER_OFFSET_Y = clamp(
-
                     CENTER_OFFSET_Y + 0.01,
-
                     -0.25,
-
                     0.25
-
                 )
+
+                reset_tracking = True
+
+                print(
+                    f"Offset Y: {CENTER_OFFSET_Y:.2f}"
+                )
+
+            # Reset head position
 
             elif key == ord("r"):
 
@@ -1529,13 +1461,34 @@ def main():
 
                 reset_head()
 
+                reset_tracking = True
+
+            # Clear old target information after
+            # changing modes or calibration.
+
+            if reset_tracking:
+
                 target_id = None
+
+                has_target = False
 
                 smoothed_position = None
 
+                previous_source = None
+
                 confirmation_count = 0
 
-                previous_source = None
+                last_target_seen = 0.0
+
+                last_servo_update = 0.0
+
+                if tracking_enabled:
+
+                    action = "ACQUIRING TARGET"
+
+                else:
+
+                    action = "TRACKING PAUSED"
 
     except KeyboardInterrupt:
 
@@ -1559,21 +1512,34 @@ def main():
 
                 my_dog.close()
 
+        elapsed = (
+            time.monotonic() - start_time
+        )
+
+        fps = frame_count / max(
+            elapsed,
+            0.001
+        )
+
         print("\n================================")
-        print("         TEST SUMMARY")
+        print("          TEST SUMMARY")
         print("================================")
-
-        elapsed = time.monotonic() - start_time
-
-        fps = frame_count / max(elapsed, 0.001)
 
         print(f"Frames processed: {frame_count}")
 
         print(f"Average FPS: {fps:.2f}")
 
-        print(f"CENTER_OFFSET_X = {CENTER_OFFSET_X:.2f}")
+        print("\nFinal calibration:")
 
-        print(f"CENTER_OFFSET_Y = {CENTER_OFFSET_Y:.2f}")
+        print(
+            f"CENTER_OFFSET_X = "
+            f"{CENTER_OFFSET_X:.2f}"
+        )
+
+        print(
+            f"CENTER_OFFSET_Y = "
+            f"{CENTER_OFFSET_Y:.2f}"
+        )
 
         print(f"YAW_SIGN = {YAW_SIGN}")
 
@@ -1583,7 +1549,7 @@ def main():
 
 
 # ==========================================
-# 16. START PROGRAM
+# 17. START PROGRAM
 # ==========================================
 
 if __name__ == "__main__":
