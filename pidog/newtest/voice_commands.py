@@ -46,7 +46,7 @@ SETTLE_TIME = 1.5
 
 # False = speech recognition testing only
 # True = enable physical robot movements
-ENABLE_MOVEMENT = False
+ENABLE_MOVEMENT = True
 
 
 # ==========================================
