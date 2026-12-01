@@ -129,6 +129,11 @@ BODY_DWELL = 0.25
 BODY_COOLDOWN = 0.5
 BODY_BURST_REST = 2.0
 AUTO_RECOVER_TURNS = False
+SUPERVISED_TURNS = False
+APPROACH_STOP_CM = 45.0
+APPROACH_RESUME_CM = 60.0
+forward_seen = 0.0
+forward_target_ok = False
 BODY_MAX_CYCLES = 3
 BODY_CLEARANCE_CM = 60.0
 BODY_RESUME_CM = 70.0
@@ -582,7 +587,9 @@ class ClearanceMonitor:
     Polls spaced in time, not guaranteed independent hardware samples.
     Every observed invalid/close reading immediately closes the gate.
     """
-    def __init__(self):
+    def __init__(self, stop=None, resume=None):
+        self.stop = BODY_CLEARANCE_CM if stop is None else stop
+        self.resume = BODY_RESUME_CM if resume is None else resume
         self.reset()
 
     def reset(self):
@@ -613,17 +620,17 @@ class ClearanceMonitor:
             self.clear = False
             self.status = 'SENSOR FAULT - REARM'
             return
-        if distance <= BODY_CLEARANCE_CM:
+        if distance <= self.stop:
             self.clear = False
             self.count = 0
             self.last_count = now
             self.status = 'OBSTACLE - HOLD'
         elif self.clear:
             self.status = 'CLEAR'
-        elif distance < BODY_RESUME_CM:
+        elif distance < self.resume:
             self.count = 0
             self.last_count = now
-            self.status = 'WAIT 70 CM'
+            self.status = f'WAIT {self.resume:g} CM'
         elif now - self.last_count >= CLEARANCE_POLL_INTERVAL:
             self.last_count = now
             self.count += 1
@@ -640,9 +647,15 @@ class ClearanceMonitor:
 
 
 clearance = ClearanceMonitor()
+approach_clearance = ClearanceMonitor(APPROACH_STOP_CM, APPROACH_RESUME_CM)
+
+def turn_clear():
+    return SUPERVISED_TURNS or clearance.clear
 
 
 def check_body_clearance():
+    if SUPERVISED_TURNS:
+        return clearance.distance
     if not clearance.poll():
         raise ClearanceHold(clearance.status)
     return clearance.distance
@@ -716,6 +729,9 @@ def gyro_rate():
 
 def wait_stationary_clearance(stage, recovering=False):
     """Wait without commanding any leg motion; never treat an invalid echo as clear."""
+    if SUPERVISED_TURNS:
+        body_key()
+        return
     deadline = time.monotonic() + PREPARE_CLEARANCE_TIMEOUT
     while True:
         body_key()
@@ -775,7 +791,7 @@ def prepare_body(recovering=False):
             clearance.poll()
             samples.append(gyro_rate())
             time.sleep(.02)
-        if clearance.fault:
+        if clearance.fault and not SUPERVISED_TURNS:
             raise BodyAbort("Sensor fault during calibration")
         wait_stationary_clearance('After calibration', recovering)
         bias = sum(samples) / len(samples)
@@ -871,10 +887,44 @@ def recover_interrupted_turn(camera):
     return prepare_body(recovering=True)
 
 
+def forward_cycle(camera):
+    """One supervised forward gait; never bypass range or target checks."""
+    def guard():
+        body_key()
+        now = time.monotonic()
+        item, failed = camera.get()
+        if failed or item is None or now - item[1] > .8:
+            raise BodyAbort('Forward: camera unavailable')
+        if not forward_target_ok or now - forward_seen > .5:
+            raise BodyAbort('Forward: target lost or misaligned')
+        if not approach_clearance.poll():
+            raise BodyAbort('Forward: ' + approach_clearance.status)
+    body_key()
+    if not my_dog.is_legs_done() or not my_dog.is_head_done():
+        raise BodyAbort('Forward: servos busy')
+    if abs(current_yaw) > 1 or abs(current_pitch) > 1:
+        raise BodyAbort('Forward: head not neutral')
+    guard()
+    start = time.monotonic()
+    try:
+        my_dog.do_action('forward', step_count=1, speed=BODY_TURN_SPEED, pitch_comp=0)
+        while True:
+            guard()
+            if my_dog.is_legs_done():
+                break
+            if time.monotonic() - start > BODY_TURN_TIMEOUT:
+                raise BodyAbort('Forward: gait timeout')
+            time.sleep(.02)
+    finally:
+        my_dog.body_stop()
+    return None
+
+
 def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
     global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
+    global SUPERVISED_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -884,7 +934,17 @@ def configure():
     parser.add_argument("--preview", action="store_true", help="Disable robot initialization and servo commands")
     parser.add_argument("--hfov", type=float, default=0.0, help="Measured horizontal camera FOV in degrees; 0 uses yaw-only turn trigger")
     parser.add_argument("--recover-turns", action="store_true", help="Supervised only: one automatic stand recovery per turning burst after transient invalid range")
+    parser.add_argument('--supervised-turns', action='store_true', help='Operator must verify all-around clearance: bypass ultrasonic gate for standing/rotation only')
+    parser.add_argument('--stop-cm', type=float, default=45.0, help='Forward stop threshold (minimum 30 cm); actual stopping distance is not guaranteed')
     args = parser.parse_args()
+    if not math.isfinite(args.stop_cm) or not 30 <= args.stop_cm <= 150:
+        parser.error('--stop-cm must be 30 to 150')
+    SUPERVISED_TURNS = args.supervised_turns
+    APPROACH_STOP_CM = args.stop_cm
+    APPROACH_RESUME_CM = args.stop_cm + 15
+    approach_clearance = ClearanceMonitor(APPROACH_STOP_CM, APPROACH_RESUME_CM)
+    if SUPERVISED_TURNS:
+        print('WARNING: supervised turns/standing have NO ultrasonic protection. Verify all sides; SPACE stops.', flush=True)
     AUTO_RECOVER_TURNS = args.recover_turns
     if not 0 <= args.hfov <= 120:
         parser.error("--hfov must be between 0 and 120")
@@ -903,6 +963,7 @@ def configure():
 
 
 def main():
+    global forward_seen, forward_target_ok
     global tracking_enabled
     global CENTER_OFFSET_X
     global CENTER_OFFSET_Y
@@ -911,7 +972,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - clearance arming fix")
+    print("    PIDOG BODY ALIGNMENT V6 - split turn / approach control")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -964,6 +1025,7 @@ def main():
     search_direction = 0
     search_armed = False
     body_enabled = False
+    follow_enabled = False
     arm_pending = False
     arm_deadline = 0.0
     body_bias = None
@@ -998,7 +1060,7 @@ def main():
         print("B - Arm/disarm body turning (stands and calibrates IMU)")
         print("C - Confirm a changed target ID (only after visually checking target)")
         print("SPACE - Pause/disarm motion; Q - Quit")
-        print("Body turning starts OFF; no forward walking.")
+        print("Body turning starts OFF; G toggles supervised forward approach after B. SPACE stops.")
         print("Lower-body-only initial targets require C before turning; pair-only poses are head-only.")
         print("\nAutomatic tracking starts PAUSED.")
         while True:
@@ -1075,10 +1137,15 @@ def main():
                     body_bias = value
                     # Keep original target lock and burst budget. Fresh pose required.
                     print('Recovery stand complete; waiting for original target and clearance.', flush=True)
+                elif kind == "forward":
+                    approach_clearance.reset()
+                    print("Forward cycle completed; rechecking target and clearance.", flush=True)
                 elif kind == "turn":
                     body_cycles += 1
                     move_head(current_yaw - YAW_SIGN * value, current_pitch)
                     print(f"Body turn completed: {value:+.1f} deg", flush=True)
+                if cancelled or exc is not None:
+                    follow_enabled = False
                 body_last_turn = time.monotonic()
                 body_since = None
                 aligned_since = None
@@ -1118,6 +1185,13 @@ def main():
                 for person in people
                 if person["position"] is not None
             ]
+            if busy and worker.kind == 'forward':
+                matching = [p for p in valid_people if p['id'] == locked_body_id and p['body_ok']]
+                forward_target_ok = (len(valid_people) == 1 and len(matching) == 1
+                    and frame_age <= MAX_FRAME_AGE
+                    and abs((float(matching[0]['position'][0]) - center_x) / (width/2)) <= .25)
+                if forward_target_ok:
+                    forward_seen = captured
             # ==================================
             # FIND EXISTING TRACKING TARGET
             # ==================================
@@ -1191,18 +1265,20 @@ def main():
                 else:
                     body_verified_frames = 0
             if ENABLE_HEAD_MOVEMENT and not busy:
+                if SUPERVISED_TURNS and clearance.fault:
+                    clearance.reset()
                 clearance.poll()
-                if body_enabled and clearance.fault:
+                if body_enabled and clearance.fault and not SUPERVISED_TURNS:
                     body_enabled = False
                     body_stop_reason = 'No valid ultrasonic reading for 10 seconds'
                     my_dog.body_stop()
                 if arm_pending:
-                    if clearance.fault or now >= arm_deadline:
+                    if (clearance.fault and not SUPERVISED_TURNS) or now >= arm_deadline:
                         arm_pending = False
                         body_stop_reason = 'Arming timeout: ' + clearance.status
-                    elif clearance.clear and my_dog.is_head_done() and my_dog.is_legs_done():
+                    elif turn_clear() and my_dog.is_head_done() and my_dog.is_legs_done():
                         arm_pending = False
-                        print('Clearance verified; standing and calibrating.', flush=True)
+                        print('Supervised standing/calibrating (range gate bypassed).' if SUPERVISED_TURNS else 'Clearance verified; standing and calibrating.', flush=True)
                         worker.start('prepare', prepare_body)
                         busy = True
                         fresh = False
@@ -1211,7 +1287,7 @@ def main():
             if body_enabled:
                 if not tracking_enabled:
                     body_status = "PAUSED - press T"
-                elif not clearance.clear:
+                elif not turn_clear():
                     body_status = clearance.status
                 elif not fresh:
                     body_status = "WAIT FRESH FRAME"
@@ -1315,7 +1391,7 @@ def main():
                     aligned_since = None
                 # Body alignment: only from a fresh, single, confirmed target.
                 # Camera right is positive body rotation; servo yaw sign is inverted.
-                body_candidate = (body_enabled and tracking_enabled and clearance.clear
+                body_candidate = (body_enabled and tracking_enabled and turn_clear()
                                   and confirmation_count >= REQUIRED_CONFIRMATIONS
                                   and body_verified_frames >= HUMAN_CONFIRMATIONS
                                   and target["body_ok"] and target["id"] is not None
@@ -1353,7 +1429,7 @@ def main():
                 if body_ready and ENABLE_HEAD_MOVEMENT and (not my_dog.is_head_done() or not my_dog.is_legs_done()):
                     body_ready = False
                     body_status = "WAIT SERVOS"
-                if body_enabled and not clearance.clear:
+                if body_enabled and not turn_clear():
                     body_status = clearance.status
                 if body_ready and time.monotonic() - captured > MAX_FRAME_AGE:
                     body_ready = False
@@ -1370,6 +1446,29 @@ def main():
                 # ==============================
                 # AUTOMATIC HEAD MOVEMENT
                 # ==============================
+                elif (follow_enabled and body_enabled and tracking_enabled and fresh
+                      and target['id'] == locked_body_id and target['body_ok']
+                      and body_verified_frames >= HUMAN_CONFIRMATIONS
+                      and abs(current_yaw) <= BODY_RELEASE and abs(error_x) <= .12):
+                    if abs(current_yaw) > 1 or abs(current_pitch) > 1:
+                        approach_clearance.reset()
+                        if move_head(0, 0):
+                            waiting_for_servo = True
+                        action = 'APPROACH: CENTER HEAD'
+                    else:
+                        # Recheck after neutral head and fresh visual confirmation.
+                        approach_clearance.poll()
+                        action = 'APPROACH: ' + approach_clearance.status
+                        if (approach_clearance.clear and not approach_clearance.fault
+                                and now - body_last_turn >= BODY_COOLDOWN
+                                and my_dog.is_head_done() and my_dog.is_legs_done()
+                                and time.monotonic() - captured <= MAX_FRAME_AGE):
+                            forward_seen = captured
+                            forward_target_ok = True
+                            worker.start('forward', forward_cycle, camera)
+                            busy = True
+                            body_verified_frames = 0
+                            action = 'FORWARD - SPACE STOPS'
                 elif not tracking_enabled:
                     action = "TRACKING PAUSED"
                 elif (
@@ -1393,6 +1492,8 @@ def main():
                         smoothed_position = None
                         if torso_mode:
                             action = f"TRACKING {source} - LIMITED PITCH"
+            if not busy and not action.startswith('APPROACH:'):
+                approach_clearance.reset()
             # ==================================
             # HANDLE TEMPORARY TARGET LOSS
             # ==================================
@@ -1595,13 +1696,13 @@ def main():
             # DISPLAY SYSTEM INFORMATION
             # ==================================
             if worker.busy:
-                body_status = {"prepare": "ARMING", "recover": "RECOVERING STANCE", "turn": "TURNING"}[worker.kind]
+                body_status = {"prepare": "ARMING", "recover": "RECOVERING STANCE", "turn": "TURNING", "forward": "FORWARD"}[worker.kind]
                 if worker.kind == 'prepare':
                     body_status += ' | ' + clearance.status
                 action = body_status + " - SPACE STOPS"
             elif arm_pending:
-                body_status = 'ARMING: ' + clearance.status
-                if clearance.clear:
+                body_status = 'ARMING: SUPERVISED' if SUPERVISED_TURNS else 'ARMING: ' + clearance.status
+                if turn_clear():
                     body_status = 'ARMING: WAIT SERVOS'
             elif not body_enabled:
                 body_status = "OFF: " + body_stop_reason
@@ -1630,7 +1731,9 @@ def main():
                 f"Body cycles: {body_cycles}/{BODY_MAX_CYCLES}",
                 f"Body: {body_status[:38]}",
                 f"Range: {clearance.distance:.1f} cm | {clearance.status}",
-                f"Invalid polls: {clearance.invalid_polls}"
+                f"Invalid polls: {clearance.invalid_polls}",
+                f"Turn range gate: {'OFF (supervised)' if SUPERVISED_TURNS else 'ON'}",
+                f"Approach G: {follow_enabled} | {approach_clearance.status}"
             ]
             # Dark information panel for readability.
             info_overlay = frame.copy()
@@ -1716,7 +1819,7 @@ def main():
             if key in (ord("q"), 27):
                 break
             elif worker.busy:
-                if key in (32, ord('b'), ord('t'), ord('r')):
+                if key in (32, ord('b'), ord('t'), ord('r'), ord('g')):
                     worker.cancel()
                     tracking_enabled = False
                     body_enabled = False
@@ -1733,6 +1836,14 @@ def main():
                 reset_tracking = True
                 body_stop_reason = "Operator stop"
                 print("All tracking paused; body disarmed.")
+            elif key == ord("g"):
+                if body_enabled and tracking_enabled:
+                    follow_enabled = not follow_enabled
+                    approach_clearance.reset()
+                    forward_target_ok = False
+                    print(f'Supervised approach: {follow_enabled}; stop threshold {APPROACH_STOP_CM:g} cm', flush=True)
+                else:
+                    print('G requires armed body tracking (B).')
             elif key == ord("c"):
                 if (body_enabled and tracking_enabled and fresh
                         and time.monotonic() - captured <= MAX_FRAME_AGE
@@ -1885,6 +1996,8 @@ def main():
             # Clear old target information after
             # changing modes or calibration.
             if reset_tracking:
+                follow_enabled = False
+                approach_clearance.reset()
                 aligned_since = None
                 if key not in (ord('b'), ord('t')):
                     arm_pending = False
