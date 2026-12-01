@@ -33,7 +33,7 @@ KEYPOINT_CONFIDENCE = 0.50
 # ==========================================
 
 CENTER_OFFSET_X = 0.16
-CENTER_OFFSET_Y = 0.00
+CENTER_OFFSET_Y = -0.24
 
 # Smaller adaptive center region
 MIN_TOLERANCE = 0.04
@@ -61,7 +61,7 @@ HEAD_ROLL = 0
 
 # Change these signs if movement is reversed
 YAW_SIGN = -1
-PITCH_SIGN = 1
+PITCH_SIGN = -1
 
 # Proportional controller gains
 KP_YAW = 6.0
