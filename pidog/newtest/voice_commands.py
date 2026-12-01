@@ -27,10 +27,14 @@ MODEL_NAME = "vosk-model-small-en-us-0.15"
 
 MODEL_PATH = BASE_DIR / "models" / MODEL_NAME
 
-BLOCK_SIZE = 8000
+# Audio configuration
+BLOCK_SIZE = 4000
+AUDIO_QUEUE_SIZE = 100
 
+# Minimum speech recognition confidence
 MIN_CONFIDENCE = 0.75
 
+# Robot movement speeds
 STAND_SPEED = 50
 SIT_SPEED = 50
 LIE_SPEED = 50
@@ -40,8 +44,9 @@ TAIL_STEPS = 3
 
 SETTLE_TIME = 1.5
 
-# Set True only when testing robot movements
-ENABLE_MOVEMENT = True
+# False = speech recognition testing only
+# True = enable physical robot movements
+ENABLE_MOVEMENT = False
 
 
 # ==========================================
@@ -52,11 +57,15 @@ my_dog = None
 
 current_posture = "unknown"
 
-audio_queue = queue.Queue(maxsize=30)
+audio_queue = queue.Queue(
+    maxsize=AUDIO_QUEUE_SIZE
+)
 
 accept_audio = threading.Event()
 
 audio_fault = threading.Event()
+
+queue_overflow = threading.Event()
 
 
 # ==========================================
@@ -149,16 +158,17 @@ def audio_callback(
     indata, frames, time_info, status
 ):
 
-    # Ignore audio during robot movements
+    # Ignore microphone input while
+    # the robot is performing an action
     if not accept_audio.is_set():
 
         return
 
+    # Record audio warnings without
+    # immediately resetting Vosk
     if status:
 
         audio_fault.set()
-
-        return
 
     try:
 
@@ -166,7 +176,26 @@ def audio_callback(
 
     except queue.Full:
 
-        audio_fault.set()
+        # Record queue overflow
+        queue_overflow.set()
+
+        # Discard oldest audio block
+        try:
+
+            audio_queue.get_nowait()
+
+        except queue.Empty:
+
+            pass
+
+        # Insert newest audio block
+        try:
+
+            audio_queue.put_nowait(bytes(indata))
+
+        except queue.Full:
+
+            pass
 
 
 # ==========================================
@@ -195,7 +224,8 @@ def initialize_robot():
     my_dog.do_action(
         "stand",
         step_count=1,
-        speed=STAND_SPEED
+        speed=STAND_SPEED,
+        pitch_comp=0
     )
 
     my_dog.wait_all_done()
@@ -303,7 +333,7 @@ def shake_paw():
 
     print("Preparing to shake paw...")
 
-    # PiDog should sit before shaking
+    # Sit before shaking paw
     if current_posture != "sitting":
 
         sit()
@@ -316,7 +346,7 @@ def shake_paw():
 
     my_dog.wait_all_done()
 
-    # Confirm the posture using the sit action
+    # Return to sitting posture
     my_dog.do_action(
         "sit",
         step_count=1,
@@ -379,12 +409,14 @@ def execute_command(command):
     print(f"EXECUTING COMMAND: {command}")
     print("================================")
 
+    # Recognition-only testing mode
     if not ENABLE_MOVEMENT:
 
         print("Movement disabled. Test mode only.")
 
         return
 
+    # Execute requested robot action
     if command == "SIT":
 
         sit()
@@ -461,19 +493,21 @@ def process_result(result):
 
     print(f"\nRecognized speech: {text}")
 
+    # Reject unknown speech
     if "[unk]" in text:
 
         print("Unknown speech ignored.")
 
         return None
 
+    # Require exact command match
     if text not in COMMANDS:
 
         print("Unknown command.")
 
         return None
 
-    # Obtain individual word confidence scores
+    # Retrieve word confidence values
     word_results = result.get("result", [])
 
     confidence_values = [
@@ -488,7 +522,9 @@ def process_result(result):
 
     if not confidence_values:
 
-        print("Confidence unavailable. Command ignored.")
+        print("Confidence unavailable.")
+
+        print("Command ignored.")
 
         return None
 
@@ -513,20 +549,42 @@ def process_result(result):
 
 
 # ==========================================
+# RESET AUDIO PROCESSING
+# ==========================================
+
+def reset_audio(recognizer):
+
+    accept_audio.clear()
+
+    clear_audio_queue()
+
+    recognizer.Reset()
+
+    audio_fault.clear()
+
+    queue_overflow.clear()
+
+    accept_audio.set()
+
+
+# ==========================================
 # MAIN PROGRAM
 # ==========================================
 
 def main():
 
     print("================================")
-    print("     PIDOG VOICE COMMANDS")
+    print("     PIDOG VOICE COMMANDS V2")
     print("================================")
 
     SetLogLevel(-1)
 
     print(f"Selected model: {MODEL_NAME}")
 
-    # Verify speech recognition model
+    # ======================================
+    # VERIFY VOSK MODEL
+    # ======================================
+
     if not MODEL_PATH.is_dir():
 
         print("ERROR: Vosk model not found.")
@@ -535,7 +593,10 @@ def main():
 
         return
 
-    # Find microphone
+    # ======================================
+    # INITIALIZE MICROPHONE
+    # ======================================
+
     device, rate = find_microphone()
 
     print("\nLoading speech recognition model...")
@@ -561,10 +622,23 @@ def main():
 
     try:
 
-        # Initialize robot hardware
+        # ==================================
+        # INITIALIZE ROBOT
+        # ==================================
+
         if ENABLE_MOVEMENT:
 
             initialize_robot()
+
+        else:
+
+            print("\nTEST MODE ENABLED")
+
+            print("Robot hardware will not initialize.")
+
+        # ==================================
+        # DISPLAY CONFIGURATION
+        # ==================================
 
         print("\nSupported commands:")
 
@@ -576,13 +650,26 @@ def main():
 
         print("Confidence checking enabled.")
 
+        print(f"Audio block size: {BLOCK_SIZE}")
+
+        print(f"Audio queue size: {AUDIO_QUEUE_SIZE}")
+
+        print("Improved audio handling enabled.")
+
         print("Press Ctrl+C to stop.")
 
         print("\nListening...")
 
+        # Tracks audio interruptions affecting
+        # the current recognized utterance
+        utterance_fault = False
+
         accept_audio.set()
 
-        # Open USB microphone
+        # ==================================
+        # OPEN MICROPHONE STREAM
+        # ==================================
+
         with sd.RawInputStream(
 
             samplerate=rate,
@@ -590,41 +677,64 @@ def main():
             device=device,
             dtype="int16",
             channels=1,
-            latency="high",
             callback=audio_callback
 
         ):
 
             while True:
 
-                # Discard corrupted or delayed audio
+                # ==================================
+                # HANDLE AUDIO WARNINGS
+                # ==================================
+
                 if audio_fault.is_set():
-
-                    accept_audio.clear()
-
-                    clear_audio_queue()
-
-                    recognizer.Reset()
 
                     audio_fault.clear()
 
-                    accept_audio.set()
+                    utterance_fault = True
 
-                    print("Audio recovered. Listening...")
+                    print(
+                        "Audio warning: "
+                        "continuing recognition."
+                    )
+
+                # ==================================
+                # HANDLE AUDIO QUEUE OVERFLOW
+                # ==================================
+
+                if queue_overflow.is_set():
+
+                    print(
+                        "Audio queue overflow. "
+                        "Discarding delayed audio."
+                    )
+
+                    reset_audio(recognizer)
+
+                    utterance_fault = False
+
+                    print("Listening...")
+
+                    continue
+
+                # ==================================
+                # RECEIVE MICROPHONE DATA
+                # ==================================
 
                 try:
 
-                    data = audio_queue.get(timeout=0.2)
+                    data = audio_queue.get(
+                        timeout=0.2
+                    )
 
                 except queue.Empty:
 
                     continue
 
-                if audio_fault.is_set():
+                # ==================================
+                # PROCESS SPEECH
+                # ==================================
 
-                    continue
-
-                # Process completed speech
                 if recognizer.AcceptWaveform(data):
 
                     result = json.loads(
@@ -633,32 +743,60 @@ def main():
 
                     command = process_result(result)
 
-                    if command is None:
+                    # Do not execute a potentially
+                    # incomplete command after
+                    # an audio interruption
+                    if (
+                        utterance_fault
+                        or audio_fault.is_set()
+                        or queue_overflow.is_set()
+                    ):
+
+                        print(
+                            "Audio interruption detected. "
+                            "Please repeat command."
+                        )
+
+                        utterance_fault = False
+
+                        reset_audio(recognizer)
 
                         print("\nListening...")
 
                         continue
 
-                    # Pause recognition during movement
+                    if command is None:
+
+                        utterance_fault = False
+
+                        continue
+
+                    # ==================================
+                    # PAUSE MICROPHONE PROCESSING
+                    # ==================================
+
                     accept_audio.clear()
 
                     clear_audio_queue()
 
-                    # Execute requested robot action
+                    # ==================================
+                    # EXECUTE ROBOT COMMAND
+                    # ==================================
+
                     execute_command(command)
 
-                    # Wait for motor vibrations to settle
-                    sleep(SETTLE_TIME)
+                    # Allow motor noise to settle
+                    if ENABLE_MOVEMENT:
 
-                    # Remove audio collected before movement
-                    clear_audio_queue()
+                        sleep(SETTLE_TIME)
 
-                    recognizer.Reset()
+                    # ==================================
+                    # RESUME LISTENING
+                    # ==================================
 
-                    audio_fault.clear()
+                    reset_audio(recognizer)
 
-                    # Resume voice recognition
-                    accept_audio.set()
+                    utterance_fault = False
 
                     print("\nListening...")
 
@@ -670,7 +808,7 @@ def main():
 
         accept_audio.clear()
 
-        # Safely close robot hardware
+        # Stop and close robot hardware
         if my_dog is not None:
 
             my_dog.body_stop()
