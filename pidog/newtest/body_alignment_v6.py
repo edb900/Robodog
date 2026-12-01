@@ -123,10 +123,12 @@ current_pitch = 0.0
 tracking_enabled = False
 
 # Body turning is opt-in and limited to supervised tests.
-BODY_TRIGGER = 20.0
-BODY_RELEASE = 12.0
-BODY_DWELL = 0.35
-BODY_COOLDOWN = 1.0
+BODY_TRIGGER = 15.0
+BODY_RELEASE = 8.0
+BODY_DWELL = 0.25
+BODY_COOLDOWN = 0.5
+BODY_BURST_REST = 2.0
+AUTO_RECOVER_TURNS = False
 BODY_MAX_CYCLES = 3
 BODY_CLEARANCE_CM = 60.0
 BODY_RESUME_CM = 70.0
@@ -564,6 +566,14 @@ class ClearanceHold(BodyAbort):
     pass
 
 
+class InterruptedRange(BodyAbort):
+    """Transient invalid range after a gait was commanded; not an obstacle."""
+    def __init__(self, rotation, gait_done):
+        super().__init__('Invalid range during turn')
+        self.rotation = rotation
+        self.gait_done = gait_done
+
+
 class ClearanceMonitor:
     """Conservative gate over the library's cached range API.
 
@@ -668,7 +678,7 @@ class BodyWorker:
             except Exception as exc:
                 try:
                     my_dog.body_stop()
-                    if kind == "prepare":
+                    if kind in ("prepare", "recover"):
                         my_dog.head_stop()
                 except Exception as stop_exc:
                     print(f"Motor stop error: {stop_exc}", flush=True)
@@ -702,13 +712,13 @@ def gyro_rate():
     return value
 
 
-def prepare_body():
+def prepare_body(recovering=False):
     # Use the previously tested V7 stand sequence. No forward action.
     clearance.reset()
     deadline = time.monotonic() + 5
     while not clearance.poll():
         body_key()
-        if clearance.fault or time.monotonic() >= deadline:
+        if clearance.fault or (recovering and clearance.status == 'OBSTACLE - HOLD') or time.monotonic() >= deadline:
             raise BodyAbort('Cannot arm: ' + clearance.status)
         time.sleep(.05)
     my_dog.body_stop()
@@ -778,6 +788,8 @@ def turn_body_cycle(direction, bias, camera):
             try:
                 check_body_clearance()
             except ClearanceHold as exc:
+                if clearance.status == 'INVALID - HOLD':
+                    raise InterruptedRange(rotation, bool(my_dog.is_legs_done())) from exc
                 raise BodyAbort('Turn interrupted: ' + str(exc) + '; inspect stance before rearming') from exc
             item, failed = camera.get()
             now = time.monotonic()
@@ -804,10 +816,45 @@ def turn_body_cycle(direction, bias, camera):
     return rotation
 
 
+def recover_interrupted_turn(camera):
+    """Supervised recovery. No turning here; stop, verify range, then stand.
+
+    IMU stillness/servo completion are not proof of physical footing.
+    Any failure in recovery requires operator inspection and rearming.
+    """
+    my_dog.body_stop()
+    deadline = time.monotonic() + 5.0
+    while True:
+        body_key()
+        item, failed = camera.get()
+        now = time.monotonic()
+        if failed or item is None or now - item[1] > .8:
+            raise BodyAbort('Recovery: camera unavailable')
+        clear = clearance.poll()
+        if clearance.fault or clearance.status == 'OBSTACLE - HOLD':
+            raise BodyAbort('Recovery: ' + clearance.status)
+        if now >= deadline:
+            raise BodyAbort('Recovery: clearance timeout')
+        if clear:
+            break
+        time.sleep(.05)
+    # Require stationary gyro readings before requesting a new stand.
+    samples = []
+    for _ in range(20):
+        body_key()
+        check_body_clearance()
+        samples.append(gyro_rate())
+        time.sleep(.02)
+    if max(samples) - min(samples) > 10 or abs(sum(samples)/len(samples)) > 10:
+        raise BodyAbort('Recovery: robot not stationary; inspect stance')
+    print('Recovery: clearance verified; attempting supervised stand and calibration.', flush=True)
+    return prepare_body(recovering=True)
+
+
 def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
-    global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV
+    global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -816,7 +863,9 @@ def configure():
     parser.add_argument("--infer-while-moving", action="store_true", help="Keep inference active during servo settling for comparison")
     parser.add_argument("--preview", action="store_true", help="Disable robot initialization and servo commands")
     parser.add_argument("--hfov", type=float, default=0.0, help="Measured horizontal camera FOV in degrees; 0 uses yaw-only turn trigger")
+    parser.add_argument("--recover-turns", action="store_true", help="Supervised only: one automatic stand recovery per turning burst after transient invalid range")
     args = parser.parse_args()
+    AUTO_RECOVER_TURNS = args.recover_turns
     if not 0 <= args.hfov <= 120:
         parser.error("--hfov must be between 0 and 120")
     CAMERA_HFOV = args.hfov
@@ -842,7 +891,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6")
+    print("    PIDOG BODY ALIGNMENT V6 - continuous turning update")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -906,6 +955,7 @@ def main():
     last_body_status = None
     worker = BodyWorker()
     aligned_since = None
+    recovery_used = False
     try:
         if ENABLE_HEAD_MOVEMENT:
             initialize_robot()
@@ -971,7 +1021,21 @@ def main():
                     body_stop_reason = "Operator stop"
                 elif exc is not None:
                     print(f"Body {kind} failed: {exc}", flush=True)
-                    if kind == "turn" and isinstance(exc, ClearanceHold):
+                    if kind == "turn" and isinstance(exc, InterruptedRange):
+                        body_cycles += 1  # interrupted attempts also consume burst budget
+                        if exc.gait_done and exc.rotation * body_direction >= 2 and not clearance.fault:
+                            # Gait already completed: don't command a new stand.
+                            move_head(current_yaw - YAW_SIGN * exc.rotation, current_pitch)
+                            print('Turn ended with invalid range; holding until clearance returns.', flush=True)
+                        elif (AUTO_RECOVER_TURNS and not recovery_used and not clearance.fault
+                              and abs(exc.rotation) <= 50 and exc.rotation * body_direction >= -5):
+                            recovery_used = True
+                            print('Transient range interruption; stopped. Starting bounded recovery.', flush=True)
+                            worker.start('recover', recover_interrupted_turn, camera)
+                        else:
+                            body_enabled = False
+                            body_stop_reason = 'Interrupted gait; inspect stance and press B'
+                    elif kind == "turn" and isinstance(exc, ClearanceHold):
                         # No gait started: retain arm state and retry clearance.
                         pass
                     else:
@@ -980,10 +1044,15 @@ def main():
                 elif kind == "prepare":
                     body_bias = value
                     body_cycles = 0
+                    recovery_used = False
                     body_enabled = True
                     tracking_enabled = True
                     body_stop_reason = ""
                     print("Body armed; tracking enabled.", flush=True)
+                elif kind == "recover":
+                    body_bias = value
+                    # Keep original target lock and burst budget. Fresh pose required.
+                    print('Recovery stand complete; waiting for original target and clearance.', flush=True)
                 elif kind == "turn":
                     body_cycles += 1
                     move_head(current_yaw - YAW_SIGN * value, current_pitch)
@@ -1124,7 +1193,7 @@ def main():
                 elif body_verified_frames < HUMAN_CONFIRMATIONS:
                     body_status = "CONFIRMING POSE"
                 elif abs(current_yaw) < BODY_TRIGGER and not CAMERA_HFOV:
-                    body_status = "HEAD ONLY: yaw < 20"
+                    body_status = f"HEAD ONLY: yaw < {BODY_TRIGGER:g}"
                 else:
                     body_status = "CHECK TURN CONDITIONS"
             if len(valid_people) > 1:
@@ -1153,7 +1222,7 @@ def main():
                     smoothed_position = None
                     confirmation_count = 0
                     previous_source = source
-                    body_verified_frames = min(body_verified_frames, 1)
+                    # Same-ID pose validation survives landmark switches.
                     reset_feedback()
                 # Smooth face coordinates.
                 if smoothed_position is None:
@@ -1208,6 +1277,7 @@ def main():
                         aligned_since = now
                     elif now - aligned_since >= 1.0:
                         body_cycles = 0
+                        recovery_used = False
                 else:
                     aligned_since = None
                 # Body alignment: only from a fresh, single, confirmed target.
@@ -1226,12 +1296,23 @@ def main():
                         body_direction = direction
                 elif abs(current_yaw) <= BODY_RELEASE or not body_candidate:
                     body_since = None
+                # A bounded burst is followed by a stationary rest, not permanent
+                # disarm. Re-enter only on a fresh, verified target and clearance.
+                if (body_candidate and body_cycles >= BODY_MAX_CYCLES
+                        and now - body_last_turn >= BODY_BURST_REST
+                        and ENABLE_HEAD_MOVEMENT and my_dog.is_legs_done()
+                        and my_dog.is_head_done()):
+                    body_cycles = 0
+                    body_since = now
+                    # Do not reset recovery_used here: at most one interrupted-gait
+                    # recovery until stable alignment or explicit rearming.
+                    print('Turn burst rest complete; rechecking alignment.', flush=True)
                 body_ready = (body_candidate and body_since is not None
                               and now - body_since >= BODY_DWELL
                               and now - body_last_turn >= BODY_COOLDOWN
                               and body_cycles < BODY_MAX_CYCLES)
                 if body_candidate and body_cycles >= BODY_MAX_CYCLES:
-                    body_status = "BURST LIMIT - B to rearm"
+                    body_status = "BURST REST - recheck target"
                 elif body_candidate and not body_ready:
                     body_status = "WAIT DWELL / COOLDOWN"
                 elif body_enabled and body_verified_frames >= HUMAN_CONFIRMATIONS and turn_needed and not body_candidate:
@@ -1481,7 +1562,7 @@ def main():
             # DISPLAY SYSTEM INFORMATION
             # ==================================
             if worker.busy:
-                body_status = "CALIBRATING" if worker.kind == "prepare" else "TURNING"
+                body_status = {"prepare": "CALIBRATING", "recover": "RECOVERING STANCE", "turn": "TURNING"}[worker.kind]
                 action = body_status + " - SPACE STOPS"
             elif not body_enabled:
                 body_status = "OFF: " + body_stop_reason
