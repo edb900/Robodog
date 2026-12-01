@@ -21,7 +21,7 @@ yolo = YOLO("yolov8n.pt")
 
 
 # cap = cv.VideoCapture(0)
-cap = cv.VideoCapture("/dev/video8", cv.CAP_V4L2)
+cap = cv.VideoCapture("/dev/video0", cv.CAP_V4L2)
 
 # Check if the camera opened successfully
 if not cap.isOpened():

@@ -9,7 +9,7 @@ from ultralytics import YOLO
 
 
 # ==========================================
-# CONFIGURATION
+# 1. CAMERA CONFIGURATION
 # ==========================================
 
 CAMERA_DEVICE = "/dev/video0"
@@ -23,18 +23,37 @@ IMAGE_SIZE = 320
 
 MIN_CONFIDENCE = 0.40
 
-# Center region of camera frame
-CENTER_TOLERANCE = 0.15
+
+# ==========================================
+# 2. ALIGNMENT CONFIGURATION
+# ==========================================
+
+# Acceptable center region
+CENTER_TOLERANCE = 0.25
+
+# Camera mounting alignment adjustment
+CENTER_OFFSET = 0.0
+
+# Position smoothing
+# Higher value = faster response
+# Lower value = smoother response
+SMOOTHING_FACTOR = 0.40
+
+# Number of consecutive matching decisions
+REQUIRED_CONFIRMATIONS = 3
 
 
 # ==========================================
-# MAIN PROGRAM
+# 3. MAIN PROGRAM
 # ==========================================
 
 def main():
 
+    global CENTER_TOLERANCE
+    global CENTER_OFFSET
+
     print("================================")
-    print("    PIDOG PERSON TRACKING")
+    print("   PIDOG PERSON TRACKING V2")
     print("================================")
 
     print("Loading YOLO model...")
@@ -43,7 +62,9 @@ def main():
 
     print("Model loaded.")
 
-    print(f"Opening camera: {CAMERA_DEVICE}")
+    # ======================================
+    # INITIALIZE CAMERA
+    # ======================================
 
     cap = cv.VideoCapture(
         CAMERA_DEVICE,
@@ -58,25 +79,58 @@ def main():
 
         return
 
-    cap.set(cv.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+    cap.set(
+        cv.CAP_PROP_FRAME_WIDTH,
+        FRAME_WIDTH
+    )
+
+    cap.set(
+        cv.CAP_PROP_FRAME_HEIGHT,
+        FRAME_HEIGHT
+    )
 
     print("Camera opened successfully.")
 
-    print("Diagnostic mode: motors disabled.")
+    print("\nKeyboard controls:")
 
-    print("Press Q to quit.")
+    print("Q - Quit")
+    print("A - Shift camera center left")
+    print("D - Shift camera center right")
+    print("W - Increase center tolerance")
+    print("S - Decrease center tolerance")
+    print("R - Reset alignment settings")
 
-    # Store previous positions by tracking ID
+    print("\nDiagnostic mode: motors disabled.")
+
+    # ======================================
+    # TRACKING VARIABLES
+    # ======================================
+
     previous_positions = {}
+
+    target_id = None
+
+    smoothed_x = None
+
+    current_action = "WAITING"
+
+    pending_action = None
+
+    confirmation_count = 0
 
     frame_count = 0
 
     start_time = time.monotonic()
 
+    last_print_time = 0
+
     try:
 
         while True:
+
+            # ==================================
+            # CAPTURE CAMERA FRAME
+            # ==================================
 
             ret, frame = cap.read()
 
@@ -90,16 +144,25 @@ def main():
 
             height, width = frame.shape[:2]
 
-            frame_center = width / 2
+            # ==================================
+            # CALCULATE CAMERA CENTER
+            # ==================================
+
+            frame_center = (
+                width / 2
+                + width * CENTER_OFFSET
+            )
 
             tolerance = width * CENTER_TOLERANCE
 
-            left_boundary = int(
-                frame_center - tolerance
+            left_boundary = max(
+                0,
+                int(frame_center - tolerance)
             )
 
-            right_boundary = int(
-                frame_center + tolerance
+            right_boundary = min(
+                width - 1,
+                int(frame_center + tolerance)
             )
 
             # ==================================
@@ -128,39 +191,46 @@ def main():
 
             active_ids = set()
 
+            # ==================================
+            # PROCESS DETECTED PEOPLE
+            # ==================================
+
             for result in results:
 
                 for box in result.boxes:
 
-                    confidence = float(box.conf[0])
+                    confidence = float(
+                        box.conf[0]
+                    )
 
                     x1, y1, x2, y2 = map(
                         int,
                         box.xyxy[0]
                     )
 
-                    # Calculate actual bounding
-                    # box center position.
-
+                    # Actual bounding box center
                     cx = (x1 + x2) // 2
-
                     cy = (y1 + y2) // 2
 
-                    area = (x2 - x1) * (y2 - y1)
+                    area = (
+                        (x2 - x1)
+                        * (y2 - y1)
+                    )
 
-                    # Obtain persistent tracking ID.
-
+                    # Get persistent tracking ID
                     track_id = None
 
                     if box.id is not None:
 
-                        track_id = int(box.id[0])
-
-                    # ==================================
-                    # CALCULATE PERSON MOVEMENT
-                    # ==================================
+                        track_id = int(
+                            box.id[0]
+                        )
 
                     movement = None
+
+                    # ==================================
+                    # MEASURE PERSON MOVEMENT
+                    # ==================================
 
                     if track_id is not None:
 
@@ -185,22 +255,7 @@ def main():
                             cy
                         )
 
-                    # ==================================
-                    # DETERMINE PERSON DIRECTION
-                    # ==================================
-
-                    if cx < left_boundary:
-
-                        direction = "LEFT"
-
-                    elif cx > right_boundary:
-
-                        direction = "RIGHT"
-
-                    else:
-
-                        direction = "CENTER"
-
+                    # Save detected person information
                     people.append({
 
                         "id": track_id,
@@ -211,89 +266,15 @@ def main():
 
                         "center_y": cy,
 
-                        "direction": direction,
+                        "area": area,
 
                         "movement": movement,
 
-                        "area": area
+                        "box": (x1, y1, x2, y2)
 
                     })
 
-                    # ==================================
-                    # DRAW DETECTION
-                    # ==================================
-
-                    cv.rectangle(
-
-                        frame,
-
-                        (x1, y1),
-
-                        (x2, y2),
-
-                        (0, 255, 0),
-
-                        2
-
-                    )
-
-                    cv.circle(
-
-                        frame,
-
-                        (cx, cy),
-
-                        5,
-
-                        (0, 0, 255),
-
-                        -1
-
-                    )
-
-                    label = (
-                        f"Person {track_id} "
-                        f"{confidence:.2f}"
-                    )
-
-                    cv.putText(
-
-                        frame,
-
-                        label,
-
-                        (x1, max(y1 - 10, 20)),
-
-                        cv.FONT_HERSHEY_SIMPLEX,
-
-                        0.5,
-
-                        (0, 255, 0),
-
-                        2
-
-                    )
-
-                    cv.putText(
-
-                        frame,
-
-                        direction,
-
-                        (x1, y2 + 20),
-
-                        cv.FONT_HERSHEY_SIMPLEX,
-
-                        0.5,
-
-                        (0, 255, 255),
-
-                        2
-
-                    )
-
-            # Remove old tracking positions.
-
+            # Remove old tracking information
             previous_positions = {
 
                 track_id: position
@@ -307,9 +288,279 @@ def main():
             }
 
             # ==================================
-            # DRAW CAMERA ALIGNMENT REGION
+            # SELECT TARGET PERSON
             # ==================================
 
+            target = None
+
+            if people:
+
+                # Continue following the same
+                # person whenever possible.
+
+                if target_id is not None:
+
+                    for person in people:
+
+                        if person["id"] == target_id:
+
+                            target = person
+
+                            break
+
+                # Select a new target if the
+                # previous person disappeared.
+
+                if target is None:
+
+                    target = max(
+
+                        people,
+
+                        key=lambda person: person["area"]
+
+                    )
+
+                    target_id = target["id"]
+
+                    smoothed_x = None
+
+                    pending_action = None
+
+                    confirmation_count = 0
+
+                    current_action = "WAITING"
+
+                    print(
+                        f"New target selected: {target_id}"
+                    )
+
+            # ==================================
+            # DETERMINE TARGET DIRECTION
+            # ==================================
+
+            if target is not None:
+
+                raw_x = target["center_x"]
+
+                # Smooth the horizontal position
+                # to reduce detection fluctuations.
+
+                if smoothed_x is None:
+
+                    smoothed_x = float(raw_x)
+
+                else:
+
+                    smoothed_x = (
+
+                        SMOOTHING_FACTOR * raw_x
+
+                        + (1 - SMOOTHING_FACTOR)
+                        * smoothed_x
+
+                    )
+
+                # Calculate normalized alignment error
+                error = (
+
+                    smoothed_x - frame_center
+
+                ) / (width / 2)
+
+                # Determine recommended action
+                if smoothed_x < left_boundary:
+
+                    new_action = "TURN LEFT"
+
+                elif smoothed_x > right_boundary:
+
+                    new_action = "TURN RIGHT"
+
+                else:
+
+                    new_action = "CENTERED"
+
+                # ==================================
+                # CONFIRM DIRECTION DECISION
+                # ==================================
+
+                if new_action == pending_action:
+
+                    confirmation_count += 1
+
+                else:
+
+                    pending_action = new_action
+
+                    confirmation_count = 1
+
+                if (
+                    confirmation_count
+                    >= REQUIRED_CONFIRMATIONS
+                ):
+
+                    current_action = pending_action
+
+                # ==================================
+                # TERMINAL OUTPUT
+                # ==================================
+
+                now = time.monotonic()
+
+                if now - last_print_time >= 0.5:
+
+                    print(
+
+                        f"Person ID: {target_id} | "
+
+                        f"Confidence: "
+                        f"{target['confidence']:.2f} | "
+
+                        f"Raw X: {raw_x} | "
+
+                        f"Smoothed X: {smoothed_x:.1f} | "
+
+                        f"Target center: {frame_center:.1f} | "
+
+                        f"Error: {error:.2f} | "
+
+                        f"Action: {current_action}"
+
+                    )
+
+                    last_print_time = now
+
+            else:
+
+                # Stop recommendation immediately
+                # when no person is visible.
+
+                current_action = "NO PERSON - STOP"
+
+                target_id = None
+
+                smoothed_x = None
+
+                pending_action = None
+
+                confirmation_count = 0
+
+                error = 0.0
+
+            # ==================================
+            # DRAW DETECTED PEOPLE
+            # ==================================
+
+            for person in people:
+
+                x1, y1, x2, y2 = person["box"]
+
+                is_target = person is target
+
+                if is_target:
+
+                    color = (0, 255, 0)
+
+                    label = (
+                        f"Target {person['id']} "
+                        f"{person['confidence']:.2f}"
+                    )
+
+                else:
+
+                    color = (0, 165, 255)
+
+                    label = (
+                        f"Person {person['id']} "
+                        f"{person['confidence']:.2f}"
+                    )
+
+                cv.rectangle(
+
+                    frame,
+
+                    (x1, y1),
+
+                    (x2, y2),
+
+                    color,
+
+                    2
+
+                )
+
+                cv.putText(
+
+                    frame,
+
+                    label,
+
+                    (x1, max(y1 - 10, 20)),
+
+                    cv.FONT_HERSHEY_SIMPLEX,
+
+                    0.5,
+
+                    color,
+
+                    2
+
+                )
+
+                # Raw detection center
+                cv.circle(
+
+                    frame,
+
+                    (
+                        person["center_x"],
+                        person["center_y"]
+                    ),
+
+                    5,
+
+                    (0, 0, 255),
+
+                    -1
+
+                )
+
+            # ==================================
+            # DRAW ACCEPTABLE CENTER REGION
+            # ==================================
+
+            overlay = frame.copy()
+
+            cv.rectangle(
+
+                overlay,
+
+                (left_boundary, 0),
+
+                (right_boundary, height - 1),
+
+                (0, 255, 0),
+
+                -1
+
+            )
+
+            frame = cv.addWeighted(
+
+                overlay,
+
+                0.10,
+
+                frame,
+
+                0.90,
+
+                0
+
+            )
+
+            # Left alignment boundary
             cv.line(
 
                 frame,
@@ -324,6 +575,7 @@ def main():
 
             )
 
+            # Right alignment boundary
             cv.line(
 
                 frame,
@@ -338,6 +590,7 @@ def main():
 
             )
 
+            # Camera alignment center
             cv.line(
 
                 frame,
@@ -348,129 +601,112 @@ def main():
 
                 (0, 255, 255),
 
-                1
+                2
 
             )
 
-            # ==================================
-            # SELECT TARGET PERSON
-            # ==================================
+            # Draw the smoothed target position
+            if target is not None:
 
-            if people:
+                cv.circle(
 
-                # Initially select the person
-                # with the largest bounding box.
+                    frame,
 
-                target = max(
+                    (
+                        int(smoothed_x),
+                        target["center_y"]
+                    ),
 
-                    people,
+                    7,
 
-                    key=lambda person: person["area"]
+                    (255, 255, 0),
 
-                )
-
-                direction = target["direction"]
-
-                cx = target["center_x"]
-
-                # Normalized horizontal error
-                # Range approximately -1 to +1.
-
-                error = (
-
-                    cx - frame_center
-
-                ) / frame_center
-
-                if direction == "LEFT":
-
-                    action = "TURN LEFT"
-
-                elif direction == "RIGHT":
-
-                    action = "TURN RIGHT"
-
-                else:
-
-                    action = "CENTERED"
-
-                movement = target["movement"]
-
-                movement_text = (
-
-                    f"{movement:.1f} px"
-
-                    if movement is not None
-
-                    else "N/A"
+                    -1
 
                 )
-
-                print(
-
-                    f"Person ID: {target['id']} | "
-
-                    f"Confidence: "
-
-                    f"{target['confidence']:.2f} | "
-
-                    f"Direction: {direction} | "
-
-                    f"Error: {error:.2f} | "
-
-                    f"Movement: {movement_text} | "
-
-                    f"Action: {action}"
-
-                )
-
-            else:
-
-                action = "NO PERSON - STOP"
-
-                print("No person detected.")
 
             # ==================================
             # CALCULATE FPS
             # ==================================
 
-            elapsed = time.monotonic() - start_time
+            elapsed = (
+                time.monotonic() - start_time
+            )
 
-            fps = frame_count / max(elapsed, 0.001)
+            fps = frame_count / max(
+                elapsed,
+                0.001
+            )
 
-            cv.putText(
+            # ==================================
+            # DISPLAY CAMERA INFORMATION
+            # ==================================
 
-                frame,
+            display_lines = [
 
                 f"FPS: {fps:.1f}",
 
-                (10, 25),
-
-                cv.FONT_HERSHEY_SIMPLEX,
-
-                0.6,
-
-                (0, 255, 255),
-
-                2
-
-            )
-
-            cv.putText(
-
-                frame,
-
                 f"People: {len(people)}",
 
-                (10, 50),
+                f"Target ID: {target_id}",
 
-                cv.FONT_HERSHEY_SIMPLEX,
+                f"Tolerance: {CENTER_TOLERANCE:.2f}",
 
-                0.6,
+                f"Offset: {CENTER_OFFSET:.2f}",
 
-                (0, 255, 255),
+                f"Error: {error:.2f}"
 
-                2
+            ]
+
+            for index, text in enumerate(
+                display_lines
+            ):
+
+                cv.putText(
+
+                    frame,
+
+                    text,
+
+                    (10, 25 + index * 23),
+
+                    cv.FONT_HERSHEY_SIMPLEX,
+
+                    0.55,
+
+                    (0, 255, 255),
+
+                    2
+
+                )
+
+            # ==================================
+            # DISPLAY ROBOT DECISION
+            # ==================================
+
+            if current_action == "CENTERED":
+
+                action_color = (0, 255, 0)
+
+            elif current_action == "NO PERSON - STOP":
+
+                action_color = (0, 0, 255)
+
+            else:
+
+                action_color = (0, 255, 255)
+
+            cv.rectangle(
+
+                frame,
+
+                (0, height - 40),
+
+                (width, height),
+
+                (0, 0, 0),
+
+                -1
 
             )
 
@@ -478,35 +714,105 @@ def main():
 
                 frame,
 
-                f"Action: {action}",
+                f"Action: {current_action}",
 
-                (10, height - 15),
+                (10, height - 13),
 
                 cv.FONT_HERSHEY_SIMPLEX,
 
-                0.6,
+                0.65,
 
-                (0, 255, 255),
+                action_color,
 
                 2
 
             )
 
             # ==================================
-            # DISPLAY LIVE CAMERA
+            # DISPLAY CAMERA WINDOW
             # ==================================
 
             cv.imshow(
 
-                "PiDog Person Tracking",
+                "PiDog Person Tracking V2",
 
                 frame
 
             )
 
-            if cv.waitKey(1) & 0xFF == ord("q"):
+            # ==================================
+            # KEYBOARD CALIBRATION
+            # ==================================
+
+            key = cv.waitKey(1) & 0xFF
+
+            if key == ord("q"):
 
                 break
+
+            elif key == ord("a"):
+
+                CENTER_OFFSET = max(
+
+                    -0.25,
+
+                    round(CENTER_OFFSET - 0.01, 2)
+
+                )
+
+                print(
+                    f"Center offset: {CENTER_OFFSET:.2f}"
+                )
+
+            elif key == ord("d"):
+
+                CENTER_OFFSET = min(
+
+                    0.25,
+
+                    round(CENTER_OFFSET + 0.01, 2)
+
+                )
+
+                print(
+                    f"Center offset: {CENTER_OFFSET:.2f}"
+                )
+
+            elif key == ord("w"):
+
+                CENTER_TOLERANCE = min(
+
+                    0.35,
+
+                    round(CENTER_TOLERANCE + 0.01, 2)
+
+                )
+
+                print(
+                    f"Center tolerance: {CENTER_TOLERANCE:.2f}"
+                )
+
+            elif key == ord("s"):
+
+                CENTER_TOLERANCE = max(
+
+                    0.05,
+
+                    round(CENTER_TOLERANCE - 0.01, 2)
+
+                )
+
+                print(
+                    f"Center tolerance: {CENTER_TOLERANCE:.2f}"
+                )
+
+            elif key == ord("r"):
+
+                CENTER_OFFSET = 0.0
+
+                CENTER_TOLERANCE = 0.25
+
+                print("Calibration settings reset.")
 
     except KeyboardInterrupt:
 
@@ -516,7 +822,10 @@ def main():
 
         elapsed = time.monotonic() - start_time
 
-        fps = frame_count / max(elapsed, 0.001)
+        fps = frame_count / max(
+            elapsed,
+            0.001
+        )
 
         cap.release()
 
@@ -532,7 +841,17 @@ def main():
 
         print(f"Average FPS: {fps:.2f}")
 
-        print("Camera released.")
+        print("\nFinal calibration settings:")
+
+        print(
+            f"CENTER_OFFSET = {CENTER_OFFSET:.2f}"
+        )
+
+        print(
+            f"CENTER_TOLERANCE = {CENTER_TOLERANCE:.2f}"
+        )
+
+        print("\nCamera released.")
 
         print("Program finished.")
 
