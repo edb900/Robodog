@@ -133,7 +133,9 @@ BODY_MAX_CYCLES = 3
 BODY_CLEARANCE_CM = 60.0
 BODY_RESUME_CM = 70.0
 CLEARANCE_CONFIRMATIONS = 3
-SENSOR_FAULT_TIMEOUT = 3.0
+SENSOR_FAULT_TIMEOUT = 10.0  # continuous invalid readings, not intermittent misses
+ARM_WAIT_TIMEOUT = 30.0
+PREPARE_CLEARANCE_TIMEOUT = 20.0
 CLEARANCE_POLL_INTERVAL = 0.20
 BODY_TURN_SPEED = 98  # Previously tested V7 gait speed
 BODY_TURN_TIMEOUT = 10.0
@@ -712,15 +714,23 @@ def gyro_rate():
     return value
 
 
-def prepare_body(recovering=False):
-    # Use the previously tested V7 stand sequence. No forward action.
-    clearance.reset()
-    deadline = time.monotonic() + 5
-    while not clearance.poll():
+def wait_stationary_clearance(stage, recovering=False):
+    """Wait without commanding any leg motion; never treat an invalid echo as clear."""
+    deadline = time.monotonic() + PREPARE_CLEARANCE_TIMEOUT
+    while True:
         body_key()
-        if clearance.fault or (recovering and clearance.status == 'OBSTACLE - HOLD') or time.monotonic() >= deadline:
-            raise BodyAbort('Cannot arm: ' + clearance.status)
+        if clearance.poll():
+            return
+        if clearance.fault or (recovering and clearance.status == 'OBSTACLE - HOLD'):
+            raise BodyAbort(stage + ': ' + clearance.status)
+        if time.monotonic() >= deadline:
+            raise BodyAbort(stage + ': clearance wait timed out')
         time.sleep(.05)
+
+
+def prepare_body(recovering=False):
+    # Wait again in the worker: clearance may change after the GUI authorizes it.
+    wait_stationary_clearance('Before head reset', recovering)
     my_dog.body_stop()
     # Cancellable neutral head command during preparation.
     global current_yaw, current_pitch
@@ -734,13 +744,22 @@ def prepare_body(recovering=False):
         time.sleep(.02)
     current_yaw = current_pitch = 0.0
     body_key()
+    # The head reset can change the echo direction. Revalidate while stationary.
+    wait_stationary_clearance('After head reset', recovering)
+    body_key()
     check_body_clearance()
     my_dog.do_action('stand', step_count=10, speed=50, pitch_comp=0)
     deadline = time.monotonic() + 10
     try:
         while not my_dog.is_legs_done():
             body_key()
-            check_body_clearance()
+            try:
+                check_body_clearance()
+            except ClearanceHold as exc:
+                # An actual incomplete gait is not safe to restart blindly.
+                if not my_dog.is_legs_done():
+                    raise BodyAbort('Standing interrupted: ' + str(exc) + '; inspect stance and press B') from exc
+                break
             if time.monotonic() >= deadline:
                 raise BodyAbort("Standing timed out")
             time.sleep(.02)
@@ -758,6 +777,7 @@ def prepare_body(recovering=False):
             time.sleep(.02)
         if clearance.fault:
             raise BodyAbort("Sensor fault during calibration")
+        wait_stationary_clearance('After calibration', recovering)
         bias = sum(samples) / len(samples)
         if max(samples) - min(samples) > 10:
             raise BodyAbort("IMU unstable during calibration")
@@ -891,7 +911,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - continuous turning update")
+    print("    PIDOG BODY ALIGNMENT V6 - clearance arming fix")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -944,6 +964,8 @@ def main():
     search_direction = 0
     search_armed = False
     body_enabled = False
+    arm_pending = False
+    arm_deadline = 0.0
     body_bias = None
     body_cycles = 0
     body_since = None
@@ -1172,8 +1194,19 @@ def main():
                 clearance.poll()
                 if body_enabled and clearance.fault:
                     body_enabled = False
-                    body_stop_reason = 'Persistent ultrasonic fault'
+                    body_stop_reason = 'No valid ultrasonic reading for 10 seconds'
                     my_dog.body_stop()
+                if arm_pending:
+                    if clearance.fault or now >= arm_deadline:
+                        arm_pending = False
+                        body_stop_reason = 'Arming timeout: ' + clearance.status
+                    elif clearance.clear and my_dog.is_head_done() and my_dog.is_legs_done():
+                        arm_pending = False
+                        print('Clearance verified; standing and calibrating.', flush=True)
+                        worker.start('prepare', prepare_body)
+                        busy = True
+                        fresh = False
+                        target = None
             body_status = "DISARMED" if not body_enabled else "ARMED - WAITING"
             if body_enabled:
                 if not tracking_enabled:
@@ -1388,7 +1421,7 @@ def main():
                     action = "NO PERSON - HOLD HEAD"
                     # Only search briefly in the last observed edge direction.
                     # No blind sweeping or leg commands.
-                    if (not busy and not body_enabled and SEARCH_ENABLED and search_armed and search_direction
+                    if (not busy and not body_enabled and not arm_pending and SEARCH_ENABLED and search_armed and search_direction
                             and now - last_target_seen <= SEARCH_WINDOW
                             and search_travel < SEARCH_MAX_DEGREES
                             and now - last_servo_update >= SERVO_UPDATE_INTERVAL):
@@ -1562,10 +1595,18 @@ def main():
             # DISPLAY SYSTEM INFORMATION
             # ==================================
             if worker.busy:
-                body_status = {"prepare": "CALIBRATING", "recover": "RECOVERING STANCE", "turn": "TURNING"}[worker.kind]
+                body_status = {"prepare": "ARMING", "recover": "RECOVERING STANCE", "turn": "TURNING"}[worker.kind]
+                if worker.kind == 'prepare':
+                    body_status += ' | ' + clearance.status
                 action = body_status + " - SPACE STOPS"
+            elif arm_pending:
+                body_status = 'ARMING: ' + clearance.status
+                if clearance.clear:
+                    body_status = 'ARMING: WAIT SERVOS'
             elif not body_enabled:
                 body_status = "OFF: " + body_stop_reason
+            if action.startswith('YAW LIMIT'):
+                action = 'YAW LIMIT - ' + ('BODY HOLD' if body_enabled or arm_pending else 'BODY OFF')
             if body_status != last_body_status:
                 print(f"BODY STATUS: {body_status}", flush=True)
                 last_body_status = body_status
@@ -1654,7 +1695,8 @@ def main():
                     f"Pitch: {current_pitch:.1f} | "
                     f"X error: {error_x:.2f} | "
                     f"Y error: {error_y:.2f} | "
-                    f"{action}",
+                    f"Range: {clearance.distance:.1f} cm | {clearance.status} | "
+                    f"Body: {body_status} | {action}",
                     flush=True
                 )
                 last_print = now
@@ -1683,6 +1725,7 @@ def main():
                 elif key != 255:
                     print("Motor busy; SPACE stops.", flush=True)
             elif key == 32:
+                arm_pending = False
                 tracking_enabled = False
                 body_enabled = False
                 if ENABLE_HEAD_MOVEMENT:
@@ -1702,18 +1745,22 @@ def main():
                 else:
                     print("C ignored: need one fresh, verified target and armed tracking.")
             elif key == ord("b"):
-                tracking_enabled = False
                 reset_tracking = True
-                if body_enabled:
+                if body_enabled or arm_pending:
+                    arm_pending = False
                     body_enabled = False
                     body_stop_reason = "Operator disarmed"
-                    print("Body turning disarmed.")
+                    my_dog.body_stop()
+                    print("Body turning disarmed; head tracking may continue.")
                 elif not ENABLE_HEAD_MOVEMENT:
                     print("Preview: body turning unavailable.")
                 else:
-                    print("Standing/calibrating: keep clear; SPACE stops.")
-                    worker.start("prepare", prepare_body)
-                    body_stop_reason = "Calibrating"
+                    clearance.reset()
+                    arm_pending = True
+                    arm_deadline = time.monotonic() + ARM_WAIT_TIMEOUT
+                    tracking_enabled = True
+                    body_stop_reason = "Waiting for clearance"
+                    print("Arming requested; waiting for safe clearance. SPACE cancels.", flush=True)
             # Enable or pause tracking
             elif key == ord("t"):
                 tracking_enabled = (
@@ -1725,6 +1772,7 @@ def main():
                         "\nAutomatic tracking enabled."
                     )
                 else:
+                    arm_pending = False
                     body_enabled = False
                     body_stop_reason = "Tracking paused"
                     if ENABLE_HEAD_MOVEMENT:
@@ -1839,6 +1887,7 @@ def main():
             if reset_tracking:
                 aligned_since = None
                 if key not in (ord('b'), ord('t')):
+                    arm_pending = False
                     body_enabled = False
                     if key != 32:
                         body_stop_reason = 'Operator reset/stop'
