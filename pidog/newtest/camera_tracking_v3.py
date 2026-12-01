@@ -32,7 +32,7 @@ KEYPOINT_CONFIDENCE = 0.50
 # Available modes: HEAD or BODY
 TRACKING_MODE = "HEAD"
 
-CENTER_OFFSET = 0.0
+CENTER_OFFSET = 0.16
 
 # Adaptive center tolerance
 MIN_TOLERANCE = 0.08
