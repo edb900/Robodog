@@ -49,7 +49,7 @@ CLOSE_PERSON_SIZE = 0.85
 # 3. HEAD SERVO CONFIGURATION
 # ==========================================
 
-HEAD_SPEED = 65
+HEAD_SPEED = 50
 
 MIN_YAW = -35
 MAX_YAW = 35
