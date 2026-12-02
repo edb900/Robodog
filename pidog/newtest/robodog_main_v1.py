@@ -33,6 +33,8 @@ MIN_TURN_CLEARANCE = 105.0
 MAX_CONSECUTIVE_RECOVERIES = 3
 MAX_TOTAL_RECOVERIES = 6
 RECOVERY_SETTLE_SECONDS = .25
+CLAP_WAIT_SECONDS = 5.0
+CLAP_FRONT_TOLERANCE = 25.0
 
 
 class StationaryRangeWindow:
@@ -500,6 +502,39 @@ class Controller:
         print(f'NO VERIFIED POSE: yaw={nav.current_yaw:+.0f}, frames={attempts}, strong={strong}', flush=True)
         return None
 
+    def clap_hint(self):
+        """Fresh sound-direction event, used only as a search hint.
+
+        Keep V7 speech listening on its existing USB stream. The direction
+        module alone cannot distinguish a clap from another loud sound.
+        """
+        self.head(0)
+        self.dog.body_stop()
+        if voice.ears is None:
+            print('CLAP: direction sensor unavailable; camera search', flush=True)
+            return None
+        self.status = 'CLAP NOW - waiting for direction'
+        try:
+            voice.reset_sound_sensor()
+            print('CLAP NOW: clap once; waiting up to 5 seconds.', flush=True)
+            end = time.monotonic() + CLAP_WAIT_SECONDS
+            while time.monotonic() < end:
+                self.check()
+                if voice.ears.isdetected():
+                    raw = float(voice.ears.read())
+                    if math.isfinite(raw) and 0 <= raw < 360:
+                        angle = voice.calibrated_angle(raw)
+                        print(f'SOUND HINT: raw {raw:.0f} deg; heading {angle:+.1f} deg', flush=True)
+                        return angle
+                    voice.reset_sound_sensor()
+                time.sleep(.02)
+        except nav.BodyAbort:
+            raise
+        except Exception as exc:
+            print(f'CLAP sensor error: {exc}; using camera search', flush=True)
+        print('CLAP: no usable direction; using camera search', flush=True)
+        return None
+
     def recall(self):
         self.deadline = time.monotonic() + SEARCH_SECONDS
         self.status = 'STANDING / CALIBRATING'
@@ -518,6 +553,18 @@ class Controller:
                     return candidate
             return None
         candidate = scan()
+        hint_direction = None
+        if candidate is None and self.args.clap_assist:
+            angle = self.clap_hint()
+            self.check()
+            if angle is not None and abs(angle) > CLAP_FRONT_TOLERANCE:
+                hint_direction = 1 if angle > 0 else -1
+                print(f'CLAP SEARCH: {"RIGHT" if hint_direction > 0 else "LEFT"} first; camera confirmation required', flush=True)
+            elif angle is not None:
+                candidate = self.observe(self.head(0))
+        # Listening for the clap does not consume the search budget.
+        search_deadline = time.monotonic() + SEARCH_SECONDS
+        self.deadline = search_deadline
         search_turns = align_turns = 0
         relative_heading = travel = 0.0
         sweeping_right = False
@@ -548,11 +595,15 @@ class Controller:
                     self.head(0)
                     return 'Person lost during alignment; no forward movement'
                 if (search_turns >= MAX_SEARCH_TURNS or travel >= MAX_SEARCH_TRAVEL_DEG
+                        or (hint_direction is not None and travel >= 360)
                         or (left_endpoint is not None and relative_heading-left_endpoint >= 360)):
                     self.head(0)
                     return 'Person not found; no forward movement'
-                direction, sweeping_right = search_direction(relative_heading, sweeping_right)
-                if sweeping_right and left_endpoint is None:
+                if hint_direction is not None:
+                    direction = hint_direction
+                else:
+                    direction, sweeping_right = search_direction(relative_heading, sweeping_right)
+                if hint_direction is None and sweeping_right and left_endpoint is None:
                     left_endpoint = relative_heading
                     print('SEARCH: left probe complete; sweeping RIGHT', flush=True)
                 search_turns += 1
@@ -569,7 +620,7 @@ class Controller:
             # At the left probe boundary, inspect both sides before reversing.
             # On the right sweep, use head scans less often to save time.
             if candidate is None and (not searching or
-                    (not sweeping_right and relative_heading <= -LEFT_PROBE_DEG) or
+                    (hint_direction is None and not sweeping_right and relative_heading <= -LEFT_PROBE_DEG) or
                     search_turns % 5 == 0):
                 candidate = scan()
 
@@ -718,6 +769,7 @@ def main():
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
+    parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use a fresh sound-direction event when camera search fails')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     args=parser.parse_args()
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
@@ -742,13 +794,15 @@ def main():
     dog=None; ctl=None
     try:
         dog=Pidog(); nav.my_dog=voice.my_dog=dog
+        voice.ears = next((v for v in vars(dog).values() if isinstance(v, voice.SoundDirection)), None)
+        print(f"Clap assist: {'ON' if args.clap_assist and voice.ears is not None else 'OFF / unavailable'}", flush=True)
         dog.body_stop()
         print('Supervised demo: clear ALL sides; person remains stationary. Range does not identify a person.')
         input('Inspect stance and area, then press Enter: ')
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V6 (filtered stationary range): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V7 (filtered range + clap assist): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
