@@ -29,7 +29,7 @@ def main():
             writer = csv.writer(f)
             writer.writerow(['distance_cm','trial','frame','width','height',*PAIRS,'box_width','box_height'])
             print('Keep head neutral, robot stationary and camera in recall position. No motors are controlled.')
-            for distance in (45,60,90,150,250):
+            for distance in (50, 150, 250):
                 for trial in (1,2):
                     input(f'Stand {distance} cm from robot, trial {trial} (normal stance, then slightly different stance). Press Enter: ')
                     data = {k:[] for k in PAIRS}
