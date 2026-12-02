@@ -23,7 +23,7 @@ LEFT_PROBE_DEG = 45.0
 MAX_SEARCH_TRAVEL_DEG = 420.0
 SEARCH_OBSERVE_SECONDS = 1.5
 HEAD_SCAN = (0, 30, -30)
-ALIGN_ERROR = .15
+ALIGN_ERROR = .25
 POSE_VOTES = 3
 HEADING_DEADBAND = 10.0
 MAX_HEADING_CORRECTIONS = 6
@@ -72,9 +72,10 @@ class HeadingEstimate:
 def heading_guided_forward(camera, bias, controller):
     """Range-protected gait cycles with stationary visual heading feedback."""
     dog = nav.my_dog
-    deadline = time.monotonic() + 60.0
+    deadline = time.monotonic() + 75.0
     estimate = HeadingEstimate(bias)
     corrections = 0
+    recoveries = 0
     near_since = None
     confirmed_near = float('inf')
 
@@ -93,7 +94,10 @@ def heading_guided_forward(camera, bias, controller):
             d = float(dog.read_distance())
         except Exception:
             d = float('nan')
-        return d if math.isfinite(d) and 2 <= d <= 400 else None
+        if not math.isfinite(d) or not 2 <= d <= 400:
+            print(f'INVALID RANGE: {d!r}', flush=True)
+            return None
+        return d
 
     def observe(d):
         nonlocal near_since, confirmed_near
@@ -135,7 +139,7 @@ def heading_guided_forward(camera, bias, controller):
             while True:
                 count = 0
                 ranges = []
-                wait_until = time.monotonic() + 4.0
+                wait_until = time.monotonic() + 8.0
                 while count < nav.CLEARANCE_CONFIRMATIONS:
                     now = check()
                     d = distance()
@@ -158,7 +162,8 @@ def heading_guided_forward(camera, bias, controller):
                 if observe(d):
                     return stopping()
                 if d is None or d < nav.APPROACH_STOP_CM + 15:
-                    raise nav.BodyAbort('Demo approach: clearance changed before gait')
+                    print('HOLD: clearance changed before gait; rechecking stationary', flush=True)
+                    continue
                 # Pause preview inference while obtaining fresh stationary pose votes.
                 controller.status = 'VISUAL ALIGNMENT'
                 error = controller.observe(time.monotonic(), seconds=2.5)
@@ -167,7 +172,8 @@ def heading_guided_forward(camera, bias, controller):
                 if observe(d):
                     return stopping()
                 if d is None or d < nav.APPROACH_STOP_CM + 15:
-                    raise nav.BodyAbort('Approach: clearance unavailable after vision check')
+                    print('HOLD: clearance changed after vision; rechecking stationary', flush=True)
+                    continue
                 if error is None:
                     raise nav.BodyAbort('Approach: person lost; no further forward movement')
                 direction = heading_decision(0, error, controller.args.align_error)
@@ -181,7 +187,7 @@ def heading_guided_forward(camera, bias, controller):
                 controller.status = 'CHECKING TURN CLEARANCE'
                 turn_limit = max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60)
                 clear_count = 0
-                clear_until = time.monotonic() + 4.0
+                clear_until = time.monotonic() + 8.0
                 while clear_count < nav.CLEARANCE_CONFIRMATIONS:
                     check()
                     d = distance()
@@ -209,7 +215,8 @@ def heading_guided_forward(camera, bias, controller):
                     # Return through normal clearance checks before forward gait.
                     continue
                 if d is None or d < turn_limit:
-                    raise nav.BodyAbort('Approach: turn clearance changed; no turn')
+                    print('HOLD: turn clearance changed; rechecking stationary', flush=True)
+                    continue
                 if corrections >= MAX_HEADING_CORRECTIONS:
                     raise nav.BodyAbort('Approach: visual correction limit; inspect and rearm')
                 corrections += 1
@@ -224,13 +231,16 @@ def heading_guided_forward(camera, bias, controller):
             estimate.begin()
             gait_start = time.monotonic()
             dog.do_action('forward', step_count=1, speed=nav.BODY_TURN_SPEED, pitch_comp=0)
+            interrupted = False
             while True:
                 now = check()
                 d = distance()
                 if observe(d):
                     return stopping()
                 if d is None:
-                    raise nav.BodyAbort('Demo approach: invalid range during gait; inspect stance and rearm')
+                    dog.body_stop()
+                    interrupted = True
+                    break
                 estimate.sample()
                 if abs(estimate.angle) > 35:
                     raise nav.BodyAbort('Approach: excessive gait rotation')
@@ -239,6 +249,22 @@ def heading_guided_forward(camera, bias, controller):
                 if now - gait_start > nav.BODY_TURN_TIMEOUT:
                     raise nav.BodyAbort('Demo approach: gait timeout')
                 time.sleep(.05)
+            if interrupted:
+                recoveries += 1
+                if recoveries > 3:
+                    raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
+                controller.status = 'RANGE RECOVERY - STOPPED'
+                print(f'HOLD: invalid range; motors stopped; recovery {recoveries}/3', flush=True)
+                until = time.monotonic() + 1.0
+                while time.monotonic() < until:
+                    check()
+                    if observe(distance()):
+                        return stopping()
+                    time.sleep(.05)
+                if not dog.is_legs_done():
+                    raise nav.BodyAbort('Recovery: legs not stationary')
+                # Next cycle requires full stationary clearance and fresh pose.
+                continue
             # Include the brief settling interval in the heading estimate.
             settle_until = time.monotonic() + .15
             while time.monotonic() < settle_until:
@@ -247,11 +273,19 @@ def heading_guided_forward(camera, bias, controller):
                 if observe(d):
                     return stopping()
                 if d is None:
-                    raise nav.BodyAbort('Demo approach: invalid range during settling')
+                    dog.body_stop()
+                    interrupted = True
+                    break
                 estimate.sample()
                 if abs(estimate.angle) > 35:
                     raise nav.BodyAbort('Approach: excessive gait rotation')
                 time.sleep(.03)
+            if interrupted:
+                recoveries += 1
+                if recoveries > 3:
+                    raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
+                print(f'HOLD: invalid settling range; recovery {recoveries}/3', flush=True)
+                continue
             print(f'Forward cycle completed; heading drift {estimate.angle:+.1f} deg', flush=True)
         raise nav.BodyAbort('Demo approach cycle limit; inspect and rearm')
     finally:
@@ -649,7 +683,7 @@ def main():
     parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
                         help='Horizontal camera alignment offset as fraction of frame width')
     parser.add_argument('--align-error',type=float,default=ALIGN_ERROR,
-                        help='Normalized initial alignment deadband; default .15')
+                        help='Normalized initial alignment deadband; default .25')
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
@@ -683,7 +717,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V3: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V4 (stationary recovery): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
