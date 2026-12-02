@@ -131,6 +131,7 @@ BODY_BURST_REST = 2.0
 AUTO_RECOVER_TURNS = False
 SUPERVISED_TURNS = False
 AUTO_REACQUIRE_TURNS = False
+APPROACH_ALIGN_ERROR = 0.18  # normalized horizontal error with neutral head
 APPROACH_STOP_CM = 45.0
 APPROACH_RESUME_CM = 60.0
 forward_seen = 0.0
@@ -896,6 +897,15 @@ def recover_interrupted_turn(camera):
     return prepare_body(recovering=True)
 
 
+def approach_alignment(yaw, pitch, raw_error):
+    """Plan only after fresh pose confirmation; neutral head before ranging."""
+    if abs(yaw) > 1 or abs(pitch) > 1:
+        return 'center', 0
+    if abs(raw_error) > APPROACH_ALIGN_ERROR:
+        return 'turn', 1 if raw_error > 0 else -1
+    return 'range', 0
+
+
 def forward_cycle(camera):
     """One supervised forward gait; never bypass range or target checks."""
     def guard():
@@ -1012,7 +1022,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - improved lower-body tracking")
+    print("    PIDOG BODY ALIGNMENT V6 - forward alignment fix")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1439,6 +1449,22 @@ def main():
                                             - math.atan((center_x-width/2)/focal))
                 turn_needed = (abs(bearing) >= BODY_TRIGGER and abs(current_yaw) >= BODY_RELEASE
                                and bearing * current_yaw * YAW_SIGN > 0)
+                # Approach has its own alignment phase; never wait in the
+                # gap between BODY_RELEASE and BODY_TRIGGER. Use raw fresh
+                # pixels once the head is neutral, not stale smoothed pixels.
+                approach_active = (follow_enabled and body_enabled and tracking_enabled
+                                   and fresh and len(people) == 1
+                                   and target['id'] is not None
+                                   and target['id'] == locked_body_id
+                                   and target['body_ok']
+                                   and (not AUTO_REACQUIRE_TURNS or manually_confirmed_id == locked_body_id)
+                                   and body_verified_frames >= HUMAN_CONFIRMATIONS)
+                approach_phase, approach_direction = 'off', 0
+                if approach_active:
+                    raw_x = (float(raw_position[0]) - center_x) / (width / 2)
+                    approach_phase, approach_direction = approach_alignment(current_yaw, current_pitch, raw_x)
+                    turn_needed = approach_phase == 'turn'
+
                 search_direction = (1 if error_x > 0 else -1) if abs(error_x) >= SEARCH_EDGE_ERROR else 0
                 deadband_x = 2 * tolerance
                 deadband_y = max(2 * VERTICAL_TOLERANCE, .24) if torso_mode else 2 * VERTICAL_TOLERANCE
@@ -1462,8 +1488,8 @@ def main():
                                   and target["body_ok"] and target["id"] is not None
                                   and target["id"] == locked_body_id
                                   and turn_needed
-                                  and error_x * current_yaw * YAW_SIGN >= -.08)
-                direction = 1 if current_yaw * YAW_SIGN > 0 else -1
+                                  and (approach_active or error_x * current_yaw * YAW_SIGN >= -.08))
+                direction = approach_direction if approach_active else (1 if current_yaw * YAW_SIGN > 0 else -1)
                 if body_candidate:
                     if body_since is None or direction != body_direction:
                         body_since = now
@@ -1500,6 +1526,7 @@ def main():
                     body_ready = False
                     body_status = "WAIT FRESH FRAME"
                 if body_ready:
+                    approach_clearance.reset()
                     body_status = "TURNING"
                     action = "BODY TURN - SPACE TO STOP"
                     print(action, flush=True)
@@ -1511,20 +1538,26 @@ def main():
                 # ==============================
                 # AUTOMATIC HEAD MOVEMENT
                 # ==============================
-                elif (follow_enabled and body_enabled and tracking_enabled and fresh
-                      and target['id'] == locked_body_id and target['body_ok']
-                      and (not AUTO_REACQUIRE_TURNS or (manually_confirmed_id == locked_body_id and len(people) == 1))
-                      and body_verified_frames >= HUMAN_CONFIRMATIONS
-                      and abs(current_yaw) <= BODY_RELEASE and abs(error_x) <= .12):
-                    if abs(current_yaw) > 1 or abs(current_pitch) > 1:
+                elif approach_active:
+                    if approach_phase == 'center':
                         approach_clearance.reset()
                         if move_head(0, 0):
                             waiting_for_servo = True
+                            smoothed_position = None
+                            reset_feedback()
                         action = 'APPROACH: CENTER HEAD'
+                        body_status = action
+                    elif approach_phase == 'turn':
+                        # Keep the head neutral while waiting for a body turn.
+                        approach_clearance.reset()
+                        action = 'APPROACH: ALIGN BODY - ' + body_status
+                        body_status = action
                     else:
-                        # Recheck after neutral head and fresh visual confirmation.
+                        # Neutral head, fresh confirmed person and forward-facing
+                        # range are required before each bounded walking cycle.
                         approach_clearance.poll()
                         action = 'APPROACH: ' + approach_clearance.status
+                        body_status = action
                         if (approach_clearance.clear and not approach_clearance.fault
                                 and now - body_last_turn >= BODY_COOLDOWN
                                 and my_dog.is_head_done() and my_dog.is_legs_done()
@@ -1535,6 +1568,11 @@ def main():
                             busy = True
                             body_verified_frames = 0
                             action = 'FORWARD - SPACE STOPS'
+                elif follow_enabled and body_enabled and tracking_enabled:
+                    # Do not chase with the head while waiting for fresh pose
+                    # confirmations in approach mode.
+                    action = 'APPROACH: WAIT VERIFIED POSE'
+                    body_status = action
                 elif (AUTO_REACQUIRE_TURNS and body_enabled and tracking_enabled
                       and (reacquire.count > 0 or body_candidate)):
                     action = "HOLD HEAD - VERIFY TURN"
@@ -1604,7 +1642,7 @@ def main():
                             action = "BOUNDED SEARCH"
                         elif actual_step < 0.1:
                             search_armed = False
-            if not busy and not action.startswith('APPROACH:'):
+            if not busy and (not follow_enabled or (fresh and (target is None or not target['body_ok'] or not action.startswith('APPROACH:') or action == 'APPROACH: WAIT VERIFIED POSE'))):
                 approach_clearance.reset()
             # ==================================
             # CALCULATE ALIGNMENT REGION
@@ -1876,7 +1914,7 @@ def main():
             # DISPLAY CAMERA WINDOW
             # ==================================
             cv.imshow(
-                "PiDog Body Alignment V6 - Lower Body",
+                "PiDog Body Alignment V6 - Forward Alignment",
                 frame
             )
             # ==================================
