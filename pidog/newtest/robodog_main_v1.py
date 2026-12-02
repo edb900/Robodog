@@ -41,6 +41,37 @@ CLAP_ANGLE_TOLERANCE = 35.0
 CLAP_FRONT_TOLERANCE = 25.0
 
 
+def install_range_timing(timeout=.030, interval=.060):
+    """Process-local replacement of PiDog sampling loop; no installed edits."""
+    def sample_loop(self, distance_addr, lock):
+        self.ultrasonic.timeout = timeout
+        self._timed_range = (float('nan'), 0.0)
+        while not self._sensory_exit_flag:
+            started = time.monotonic()
+            try:
+                # Exactly one trigger per interval, including failed echoes.
+                raw = float(self.ultrasonic._read())
+            except Exception as exc:
+                print(f'ULTRASONIC READ ERROR: {exc}', flush=True)
+                raw = float('nan')
+            if not math.isfinite(raw):
+                raw = -2.0
+            with lock:
+                distance_addr.value = raw
+                self._timed_range = (raw, time.monotonic())
+            time.sleep(max(0.0, interval - (time.monotonic() - started)))
+        self._timed_range = (float('nan'), 0.0)
+
+    def read_distance(self):
+        raw, captured = getattr(self, '_timed_range', (float('nan'), 0.0))
+        if time.monotonic() - captured > .20:
+            return -2.0
+        return round(raw, 2)
+
+    Pidog._ultrasonic_thread = sample_loop
+    Pidog.read_distance = read_distance
+
+
 class StationaryRangeWindow:
     """Three valid clear polls within five; latest must be valid and clear.
 
@@ -843,6 +874,7 @@ class Controller:
 
 def main():
     parser=argparse.ArgumentParser()
+    parser.add_argument('--range-timeout-ms', type=int, choices=[17,30], default=30)
     parser.add_argument('--model',default=str(ROOT/'yolov8n-pose_ncnn_model'))
     parser.add_argument('--stop-cm',type=float,default=45)
     parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
@@ -879,6 +911,8 @@ def main():
     camera=nav.LatestCamera(cap)
     dog=None; ctl=None
     try:
+        install_range_timing(timeout=args.range_timeout_ms / 1000, interval=.060)
+        print(f"Ultrasonic timing: {args.range_timeout_ms} ms timeout, 60 ms minimum trigger interval, one sample/update", flush=True)
         dog=Pidog(); nav.my_dog=voice.my_dog=dog
         voice.ears = next((v for v in vars(dog).values() if isinstance(v, voice.SoundDirection)), None)
         print(f"Clap assist: {'ON' if args.clap_assist and voice.ears is not None else 'OFF / unavailable'}", flush=True)
@@ -888,7 +922,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V10 (timed ultrasonic sampling): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
