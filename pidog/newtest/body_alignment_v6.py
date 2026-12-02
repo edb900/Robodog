@@ -68,6 +68,12 @@ MAX_PITCH = 20
 
 HEAD_ROLL = 0
 
+# Smooth gyro-based head stabilization during supervised body turns.
+TURN_HEAD_INTERVAL = 0.08
+TURN_HEAD_STEP = 3.0
+TURN_HEAD_DEADBAND = 0.6
+LEGACY_TURN_HEAD = False
+
 YAW_SIGN = -1
 PITCH_SIGN = -1
 
@@ -694,7 +700,7 @@ class BodyWorker:
             except Exception as exc:
                 try:
                     my_dog.body_stop()
-                    if kind in ("prepare", "recover"):
+                    if kind in ("prepare", "recover", "turn"):
                         my_dog.head_stop()
                 except Exception as stop_exc:
                     print(f"Motor stop error: {stop_exc}", flush=True)
@@ -804,6 +810,21 @@ def prepare_body(recovering=False):
         my_dog.body_stop()
 
 
+def smooth_turn_head_target(start_yaw, measured_rotation, commanded_yaw, yaw_sign):
+    """Absolute IMU compensation, with mechanical and per-command limits."""
+    desired = clamp(start_yaw - yaw_sign * measured_rotation, MIN_YAW, MAX_YAW)
+    delta = clamp(desired - commanded_yaw, -TURN_HEAD_STEP, TURN_HEAD_STEP)
+    if abs(delta) < TURN_HEAD_DEADBAND:
+        return None
+    return clamp(commanded_yaw + delta, MIN_YAW, MAX_YAW)
+
+
+def coordinated_turn_head():
+    # Only in the explicit supervised turn mode: do not change the range-gated
+    # controller's sensor direction during a gait.
+    return SUPERVISED_TURNS and not LEGACY_TURN_HEAD
+
+
 def turn_body_cycle(direction, bias, camera):
     # One complete V7 gait cycle, not an exact 15-degree turn.
     # Stop on invalid range, operator input, camera failure, or timeout.
@@ -814,6 +835,10 @@ def turn_body_cycle(direction, bias, camera):
     if not my_dog.is_legs_done() or not my_dog.is_head_done():
         raise BodyAbort("Servos still moving")
     rotation = 0.0
+    start_yaw, start_pitch = current_yaw, current_pitch
+    yaw_sign = YAW_SIGN
+    stabilize_head = coordinated_turn_head()
+    last_head_update = 0.0
     start = previous = time.monotonic()
     action = 'turn_right' if direction > 0 else 'turn_left'
     try:
@@ -839,6 +864,14 @@ def turn_body_cycle(direction, bias, camera):
             # Abnormal rotation guard; a mid-gait stop may affect balance.
             if abs(rotation) > 50 or rotation * direction < -5:
                 raise BodyAbort(f"Unexpected rotation: {rotation:.1f} deg")
+            # The motor worker owns both head and leg commands during a turn.
+            # Absolute yaw reference avoids accumulating correction twice.
+            if stabilize_head and now - last_head_update >= TURN_HEAD_INTERVAL:
+                desired = smooth_turn_head_target(start_yaw, rotation, current_yaw, yaw_sign)
+                if desired is not None and my_dog.is_head_done():
+                    body_key()
+                    if move_head(desired, start_pitch):
+                        last_head_update = now
             if my_dog.is_legs_done():
                 if settled_at is None:
                     settled_at = now
@@ -950,7 +983,7 @@ def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
     global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
-    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
+    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance, LEGACY_TURN_HEAD
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -962,11 +995,13 @@ def configure():
     parser.add_argument("--recover-turns", action="store_true", help="Supervised only: one automatic stand recovery per turning burst after transient invalid range")
     parser.add_argument('--supervised-turns', action='store_true', help='Operator must verify all-around clearance: bypass ultrasonic gate for standing/rotation only')
     parser.add_argument('--auto-reacquire-turns', action='store_true', help='Supervised single-person testing: automatically accept one strongly validated person after three fresh frames; forward disabled until C confirms current ID')
+    parser.add_argument('--legacy-turn-head', action='store_true', help='Use previous post-turn head compensation for comparison')
     parser.add_argument('--stop-cm', type=float, default=45.0, help='Forward stop threshold (minimum 30 cm); actual stopping distance is not guaranteed')
     args = parser.parse_args()
     if not math.isfinite(args.stop_cm) or not 30 <= args.stop_cm <= 150:
         parser.error('--stop-cm must be 30 to 150')
     SUPERVISED_TURNS = args.supervised_turns
+    LEGACY_TURN_HEAD = args.legacy_turn_head
     AUTO_REACQUIRE_TURNS = args.auto_reacquire_turns
     if AUTO_REACQUIRE_TURNS and not SUPERVISED_TURNS:
         parser.error("--auto-reacquire-turns requires --supervised-turns")
@@ -1004,7 +1039,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - single-person continuous turning")
+    print("    PIDOG BODY ALIGNMENT V6 - smooth head / continuous turning")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1176,7 +1211,11 @@ def main():
                     print("Forward cycle completed; rechecking target and clearance.", flush=True)
                 elif kind == "turn":
                     body_cycles += 1
-                    move_head(current_yaw - YAW_SIGN * value, current_pitch)
+                    # Smooth mode already compensated during the gait. Never
+                    # subtract the full measured turn again. Fresh visual frames
+                    # will correct any remaining error after the head settles.
+                    if not coordinated_turn_head():
+                        move_head(current_yaw - YAW_SIGN * value, current_pitch)
                     print(f"Body turn completed: {value:+.1f} deg", flush=True)
                 if cancelled or exc is not None:
                     follow_enabled = False
