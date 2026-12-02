@@ -3,6 +3,8 @@
 import argparse
 import json
 import math
+import statistics
+from collections import deque
 import queue
 import threading
 import time
@@ -28,6 +30,37 @@ POSE_VOTES = 3
 HEADING_DEADBAND = 10.0
 MAX_HEADING_CORRECTIONS = 6
 MIN_TURN_CLEARANCE = 105.0
+MAX_CONSECUTIVE_RECOVERIES = 3
+MAX_TOTAL_RECOVERIES = 6
+RECOVERY_SETTLE_SECONDS = .25
+
+
+class StationaryRangeWindow:
+    """Three valid clear polls within five; latest must be valid and clear.
+
+    Invalid echoes are not distances. A valid low reading clears the history.
+    Median is diagnostic only: it never overrides a close reading.
+    """
+    def __init__(self, minimum, required=3):
+        self.minimum = minimum
+        self.required = required
+        self.samples = deque(maxlen=5)
+
+    def add(self, distance):
+        if distance is not None and distance < self.minimum:
+            self.samples.clear()
+            return False
+        self.samples.append(distance)
+        return (distance is not None and
+                len(self.valid) >= self.required)
+
+    @property
+    def valid(self):
+        return [d for d in self.samples if d is not None]
+
+    @property
+    def median(self):
+        return statistics.median(self.valid) if self.valid else None
 
 
 def heading_correction(heading, distance, stop_cm):
@@ -76,6 +109,7 @@ def heading_guided_forward(camera, bias, controller):
     estimate = HeadingEstimate(bias)
     corrections = 0
     recoveries = 0
+    total_recoveries = 0
     near_since = None
     confirmed_near = float('inf')
 
@@ -137,24 +171,20 @@ def heading_guided_forward(camera, bias, controller):
         time.sleep(.2)
         for cycle in range(nav.DEMO_MAX_CYCLES):
             while True:
-                count = 0
-                ranges = []
+                window = StationaryRangeWindow(nav.APPROACH_STOP_CM + 15,
+                                               nav.CLEARANCE_CONFIRMATIONS)
                 wait_until = time.monotonic() + 8.0
-                while count < nav.CLEARANCE_CONFIRMATIONS:
+                while True:
                     now = check()
                     d = distance()
                     if observe(d):
                         return stopping()
-                    if d is not None and d >= nav.APPROACH_STOP_CM + 15:
-                        count += 1
-                        ranges.append(d)
-                    else:
-                        count = 0
-                        ranges.clear()
+                    if window.add(d):
+                        print(f'FILTERED STATIONARY RANGE: {window.median:.1f} cm', flush=True)
+                        break
                     if now >= wait_until:
                         raise nav.BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
-                    if count < nav.CLEARANCE_CONFIRMATIONS:
-                        time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
                 check()
                 if not dog.is_legs_done() or not dog.is_head_done():
                     raise nav.BodyAbort('Demo approach: servos busy')
@@ -186,21 +216,19 @@ def heading_guided_forward(camera, bias, controller):
                 # give up immediately. Hold still and require a new clear window.
                 controller.status = 'CHECKING TURN CLEARANCE'
                 turn_limit = max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60)
-                clear_count = 0
+                window = StationaryRangeWindow(turn_limit, nav.CLEARANCE_CONFIRMATIONS)
                 clear_until = time.monotonic() + 8.0
-                while clear_count < nav.CLEARANCE_CONFIRMATIONS:
+                while True:
                     check()
                     d = distance()
                     if observe(d):
                         return stopping()
-                    if d is not None and d >= turn_limit:
-                        clear_count += 1
-                    else:
-                        clear_count = 0
+                    if window.add(d):
+                        print(f'FILTERED TURN RANGE: {window.median:.1f} cm', flush=True)
+                        break
                     if time.monotonic() >= clear_until:
                         raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
-                    if clear_count < nav.CLEARANCE_CONFIRMATIONS:
-                        time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
                 # Reverify the person after waiting; never turn on a stale pose.
                 controller.status = 'VISUAL ALIGNMENT'
                 error = controller.observe(time.monotonic(), seconds=2.5)
@@ -251,11 +279,12 @@ def heading_guided_forward(camera, bias, controller):
                 time.sleep(.05)
             if interrupted:
                 recoveries += 1
-                if recoveries > 3:
+                total_recoveries += 1
+                if recoveries > MAX_CONSECUTIVE_RECOVERIES or total_recoveries > MAX_TOTAL_RECOVERIES:
                     raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
                 controller.status = 'RANGE RECOVERY - STOPPED'
-                print(f'HOLD: invalid range; motors stopped; recovery {recoveries}/3', flush=True)
-                until = time.monotonic() + 1.0
+                print(f'HOLD: invalid range; motors stopped; recovery {recoveries}/{MAX_CONSECUTIVE_RECOVERIES}; total {total_recoveries}/{MAX_TOTAL_RECOVERIES}', flush=True)
+                until = time.monotonic() + RECOVERY_SETTLE_SECONDS
                 while time.monotonic() < until:
                     check()
                     if observe(distance()):
@@ -282,10 +311,12 @@ def heading_guided_forward(camera, bias, controller):
                 time.sleep(.03)
             if interrupted:
                 recoveries += 1
-                if recoveries > 3:
+                total_recoveries += 1
+                if recoveries > MAX_CONSECUTIVE_RECOVERIES or total_recoveries > MAX_TOTAL_RECOVERIES:
                     raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
-                print(f'HOLD: invalid settling range; recovery {recoveries}/3', flush=True)
+                print(f'HOLD: invalid settling range; recovery {recoveries}/{MAX_CONSECUTIVE_RECOVERIES}; total {total_recoveries}/{MAX_TOTAL_RECOVERIES}', flush=True)
                 continue
+            recoveries = 0  # Only an entirely successful gait resets consecutive failures.
             print(f'Forward cycle completed; heading drift {estimate.angle:+.1f} deg', flush=True)
         raise nav.BodyAbort('Demo approach cycle limit; inspect and rearm')
     finally:
@@ -717,7 +748,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V4 (stationary recovery): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V6 (filtered stationary range): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
