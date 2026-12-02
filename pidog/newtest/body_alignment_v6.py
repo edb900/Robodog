@@ -131,7 +131,9 @@ BODY_BURST_REST = 2.0
 AUTO_RECOVER_TURNS = False
 SUPERVISED_TURNS = False
 AUTO_REACQUIRE_TURNS = False
-APPROACH_ALIGN_ERROR = 0.18  # normalized horizontal error with neutral head
+AUTO_REACQUIRE_APPROACH = False
+APPROACH_LOSS_TIMEOUT = 5.0
+APPROACH_ALIGN_ERROR = 0.22  # normalized horizontal error with neutral head
 APPROACH_STOP_CM = 45.0
 APPROACH_RESUME_CM = 60.0
 forward_seen = 0.0
@@ -923,9 +925,15 @@ def forward_cycle(camera):
         raise BodyAbort('Forward: servos busy')
     if abs(current_yaw) > 1 or abs(current_pitch) > 1:
         raise BodyAbort('Forward: head not neutral')
-    guard()
+    try:
+        guard()
+    except BodyAbort as exc:
+        if body_cancel.is_set():
+            raise
+        raise ClearanceHold(str(exc)) from exc
     start = time.monotonic()
     try:
+        print('FORWARD GAIT START - SPACE STOPS', flush=True)
         my_dog.do_action('forward', step_count=1, speed=BODY_TURN_SPEED, pitch_comp=0)
         while True:
             guard()
@@ -964,11 +972,29 @@ class TurnReacquisition:
         return None
 
 
+def approach_target_policy(enabled, confirmed, locked, people, target, replacement, now, deadline, allow_replacement):
+    """Stationary only. Return (intent, confirmation, deadline, status).
+    A missing pose never grants movement; caller still needs fresh pose votes.
+    """
+    if not enabled:
+        return enabled, confirmed, deadline, ''
+    if len(people) > 1 or now > deadline:
+        return False, None, deadline, 'APPROACH: RECONFIRM C THEN G'
+    if target is not None and target['body_ok'] and target['id'] is not None:
+        if target['id'] == confirmed == locked:
+            return True, confirmed, now + APPROACH_LOSS_TIMEOUT, ''
+        if replacement is not None and replacement != confirmed:
+            if allow_replacement and len(people) == 1 and target['id'] == replacement:
+                return True, replacement, now + APPROACH_LOSS_TIMEOUT, 'APPROACH: SINGLE-PERSON ID REVALIDATED'
+            return False, None, deadline, 'APPROACH: NEW ID - CONFIRM C THEN G'
+    return True, confirmed, deadline, 'APPROACH: HOLD - REACQUIRING'
+
+
 def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
     global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
-    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
+    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, AUTO_REACQUIRE_APPROACH, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -980,12 +1006,18 @@ def configure():
     parser.add_argument("--recover-turns", action="store_true", help="Supervised only: one automatic stand recovery per turning burst after transient invalid range")
     parser.add_argument('--supervised-turns', action='store_true', help='Operator must verify all-around clearance: bypass ultrasonic gate for standing/rotation only')
     parser.add_argument('--auto-reacquire-turns', action='store_true', help='Supervised single-person testing: automatically accept one strongly validated person after three fresh frames; forward disabled until C confirms current ID')
+    parser.add_argument('--auto-reacquire-approach', action='store_true', help='Supervised single-person room only: retain approach across brief ID changes after fresh strong pose confirmation; not owner recognition')
     parser.add_argument('--stop-cm', type=float, default=45.0, help='Forward stop threshold (minimum 30 cm); actual stopping distance is not guaranteed')
     args = parser.parse_args()
     if not math.isfinite(args.stop_cm) or not 30 <= args.stop_cm <= 150:
         parser.error('--stop-cm must be 30 to 150')
     SUPERVISED_TURNS = args.supervised_turns
     AUTO_REACQUIRE_TURNS = args.auto_reacquire_turns
+    AUTO_REACQUIRE_APPROACH = args.auto_reacquire_approach
+    if AUTO_REACQUIRE_APPROACH and not AUTO_REACQUIRE_TURNS:
+        parser.error("--auto-reacquire-approach requires --auto-reacquire-turns")
+    if AUTO_REACQUIRE_APPROACH:
+        print("WARNING: approach may reacquire a different person after an ID change. Supervised single-person area only.", flush=True)
     if AUTO_REACQUIRE_TURNS and not SUPERVISED_TURNS:
         parser.error("--auto-reacquire-turns requires --supervised-turns")
     if AUTO_REACQUIRE_TURNS:
@@ -1022,7 +1054,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - forward alignment fix")
+    print("    PIDOG BODY ALIGNMENT V6 - persistent approach")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1076,6 +1108,8 @@ def main():
     search_armed = False
     body_enabled = False
     follow_enabled = False
+    approach_deadline = 0.0
+    approach_turn = False
     arm_pending = False
     arm_deadline = 0.0
     body_bias = None
@@ -1171,6 +1205,10 @@ def main():
                         else:
                             body_enabled = False
                             body_stop_reason = 'Interrupted gait; inspect stance and press B'
+                    elif kind == "forward" and isinstance(exc, ClearanceHold):
+                        # Guard rejected the start before any gait was queued.
+                        approach_clearance.reset()
+                        print('Approach start held; rechecking fresh target and clearance.', flush=True)
                     elif kind == "turn" and isinstance(exc, ClearanceHold):
                         # No gait started: retain arm state and retry clearance.
                         pass
@@ -1194,9 +1232,16 @@ def main():
                     print("Forward cycle completed; rechecking target and clearance.", flush=True)
                 elif kind == "turn":
                     body_cycles += 1
-                    move_head(current_yaw - YAW_SIGN * value, current_pitch)
+                    if approach_turn and follow_enabled:
+                        # Head was neutral at the start; keep it neutral so the
+                        # new body heading is evaluated in a fresh frame.
+                        approach_clearance.reset()
+                        approach_deadline = time.monotonic() + APPROACH_LOSS_TIMEOUT
+                    else:
+                        move_head(current_yaw - YAW_SIGN * value, current_pitch)
+                    approach_turn = False
                     print(f"Body turn completed: {value:+.1f} deg", flush=True)
-                if cancelled or exc is not None:
+                if cancelled or (exc is not None and not (kind == 'forward' and isinstance(exc, ClearanceHold))):
                     follow_enabled = False
                 body_last_turn = time.monotonic()
                 body_since = None
@@ -1307,14 +1352,20 @@ def main():
             if fresh:
                 if AUTO_REACQUIRE_TURNS and body_enabled and tracking_enabled:
                     if (target is None or target['id'] != locked_body_id
-                            or len(people) != 1):
-                        follow_enabled = False
+                            or len(people) != 1 or not target['body_ok']):
                         forward_target_ok = False
-                        manually_confirmed_id = None
                         approach_clearance.reset()
                     new_id = reacquire.observe(people, target, locked_body_id)
+                    was_following = follow_enabled
+                    follow_enabled, manually_confirmed_id, approach_deadline, approach_note = approach_target_policy(
+                        follow_enabled, manually_confirmed_id, locked_body_id, people, target,
+                        new_id, now, approach_deadline, AUTO_REACQUIRE_APPROACH)
+                    if was_following and (not follow_enabled or 'REVALIDATED' in approach_note):
+                        print(approach_note, flush=True)
                     if new_id is not None:
-                        print(f'AUTO TURN TARGET: {locked_body_id} -> {new_id}; forward requires C then G', flush=True)
+                        if manually_confirmed_id != new_id:
+                            manually_confirmed_id = None
+                        print(f'AUTO TURN TARGET: {locked_body_id} -> {new_id}; approach retained: {follow_enabled}', flush=True)
                         locked_body_id = new_id
                         body_verified_frames = HUMAN_CONFIRMATIONS - 1
                         body_since = None
@@ -1488,6 +1539,7 @@ def main():
                                   and target["body_ok"] and target["id"] is not None
                                   and target["id"] == locked_body_id
                                   and turn_needed
+                                  and (not follow_enabled or approach_active)
                                   and (approach_active or error_x * current_yaw * YAW_SIGN >= -.08))
                 direction = approach_direction if approach_active else (1 if current_yaw * YAW_SIGN > 0 else -1)
                 if body_candidate:
@@ -1530,6 +1582,7 @@ def main():
                     body_status = "TURNING"
                     action = "BODY TURN - SPACE TO STOP"
                     print(action, flush=True)
+                    approach_turn = approach_active
                     worker.start("turn", turn_body_cycle, direction, body_bias, camera)
                     busy = True
                     body_since = None
@@ -1642,6 +1695,9 @@ def main():
                             action = "BOUNDED SEARCH"
                         elif actual_step < 0.1:
                             search_armed = False
+            if follow_enabled and not busy and not target and fresh:
+                body_status = 'APPROACH: HOLD - REACQUIRING'
+                action = body_status
             if not busy and (not follow_enabled or (fresh and (target is None or not target['body_ok'] or not action.startswith('APPROACH:') or action == 'APPROACH: WAIT VERIFIED POSE'))):
                 approach_clearance.reset()
             # ==================================
@@ -1914,7 +1970,7 @@ def main():
             # DISPLAY CAMERA WINDOW
             # ==================================
             cv.imshow(
-                "PiDog Body Alignment V6 - Forward Alignment",
+                "PiDog Body Alignment V6 - Persistent Approach",
                 frame
             )
             # ==================================
@@ -1949,6 +2005,7 @@ def main():
                     print("Forward blocked: visually confirm current person with C, then G.", flush=True)
                 elif body_enabled and tracking_enabled:
                     follow_enabled = not follow_enabled
+                    approach_deadline = time.monotonic() + APPROACH_LOSS_TIMEOUT if follow_enabled else 0.0
                     approach_clearance.reset()
                     forward_target_ok = False
                     print(f'Supervised approach: {follow_enabled}; stop threshold {APPROACH_STOP_CM:g} cm', flush=True)
