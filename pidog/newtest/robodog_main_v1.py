@@ -253,6 +253,55 @@ class Controller:
         self.last_frame = -1
         self.deadline = float('inf')
         self.preview = None
+        self.preview_lock = threading.Lock()
+        self.inference_lock = threading.Lock()
+        self.preview_thread = None
+
+    def publish_preview(self, seq, captured, frame, people, phase):
+        # Keep the boxes attached to the exact image that produced them.
+        with self.preview_lock:
+            self.preview = (seq, captured, frame, people, phase)
+
+    def preview_loop(self):
+        """Display-only detection while idle, optionally during straight approach."""
+        last = -1
+        while not self.shutdown.wait(.45):
+            phase = ('IDLE' if not self.busy.is_set() else
+                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
+            if phase is None or self.fault:
+                continue
+            item, failed = self.camera.get()
+            if failed or item is None or item[0] == last:
+                continue
+            if not self.inference_lock.acquire(blocking=False):
+                continue
+            try:
+                # Do not start idle inference once recall is underway.
+                if phase == 'IDLE' and self.busy.is_set():
+                    continue
+                seq, captured, frame = item
+                last = seq
+                people = nav.detect_people(self.detector, frame)
+                self.publish_preview(seq, captured, frame, people, phase)
+            except Exception as exc:
+                print('Display preview error:', exc, flush=True)
+                return
+            finally:
+                self.inference_lock.release()
+
+    def draw_detections(self, frame, people):
+        for person in people:
+            x1, y1, x2, y2 = person['box']
+            strong = person['body_ok']
+            color = (0, 255, 0) if strong else (0, 165, 255)
+            cv.rectangle(frame, (x1,y1), (x2,y2), color, 2)
+            label = f"{person['source']} {person['confidence']:.0%} | {'POSE OK' if strong else 'HOLD'}"
+            cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, (0,0,0), 3)
+            cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, color, 1)
+            if person['position'] is not None:
+                point = tuple(map(int, person['position']))
+                cv.circle(frame, point, 6, (255,255,0), 2)
+                cv.line(frame, (int(frame.shape[1]*(.5+self.args.forward_offset_x)), point[1]), point, (255,255,0), 1)
 
     def check(self):
         nav.body_key()
@@ -274,21 +323,6 @@ class Controller:
         nav.current_yaw, nav.current_pitch = yaw, 0.0
         return time.monotonic() + .15
 
-    def show_detections(self, frame, people, captured):
-        """Publish annotated inference frame; never run inference in the GUI."""
-        image = frame.copy()
-        for person in people:
-            x1, y1, x2, y2 = map(int, person['box'])
-            strong = person['body_ok']
-            color = (0, 255, 0) if strong else (0, 165, 255)
-            cv.rectangle(image, (x1, y1), (x2, y2), color, 2)
-            label = f"{person['source']} {person['confidence']:.2f} " + ('POSE OK' if strong else 'HOLD')
-            nav.draw_text(image, label, (max(0, x1), max(75, y1-7)), color)
-            if person['position'] is not None:
-                point = tuple(map(int, person['position']))
-                cv.circle(image, point, 6, (255, 255, 0), 2)
-        self.preview = (captured, image)
-
     def observe(self, after, seconds=2.5):
         """Verify spatially consistent strong poses, not transient tracker IDs."""
         end = time.monotonic() + seconds
@@ -302,8 +336,9 @@ class Controller:
                 time.sleep(.02)
                 continue
             self.last_frame = seq
-            people = nav.detect_people(self.detector, frame)
-            self.show_detections(frame, people, captured)
+            with self.inference_lock:
+                people = nav.detect_people(self.detector, frame)
+            self.publish_preview(seq, captured, frame, people, 'SEARCH')
             self.check()
             attempts += 1
             if len(people) > 1:
@@ -480,21 +515,35 @@ class Controller:
                 return
 
     def loop(self):
+        self.preview_thread = threading.Thread(target=self.preview_loop, daemon=True)
+        self.preview_thread.start()
         while not self.shutdown.is_set():
             item, failed = self.camera.get()
             if failed: raise RuntimeError('Camera failed')
             if item is not None:
-                preview = self.preview
-                show_pose = (preview is not None and self.busy.is_set()
-                             and time.monotonic() - preview[0] <= .6
-                             and self.status in ('HEAD SEARCH', 'BODY SEARCH LEFT', 'BODY SEARCH RIGHT',
-                                                 'ALIGNING LEFT', 'ALIGNING RIGHT'))
-                frame = (preview[1] if show_pose else item[2]).copy()
+                frame=item[2].copy()
+                note = 'LIVE | no current pose overlay'
+                with self.preview_lock:
+                    snapshot = self.preview
+                if snapshot is not None:
+                    _, captured, detected_frame, people, phase = snapshot
+                    age = time.monotonic()-captured
+                    phase_ok = ((phase == 'IDLE' and not self.busy.is_set()) or
+                                (phase == 'SEARCH' and self.busy.is_set() and self.status != 'APPROACHING') or
+                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING'))
+                    if phase_ok and not self.fault and age <= .8:
+                        frame = detected_frame.copy()
+                        self.draw_detections(frame, people)
+                        note = f'{phase} | People: {len(people)} | frame {age*1000:.0f} ms old'
+                if self.status == 'APPROACHING' and not self.args.walk_preview:
+                    note = 'Range-guided walking | vision overlay paused'
+                cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,0,0),3)
+                cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
                 cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
                 cv.putText(frame,'SPACE stop | R rearm | Q quit',(10,55),cv.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
                 center = int(frame.shape[1] * (.5 + self.args.forward_offset_x))
                 cv.line(frame, (center, 65), (center, frame.shape[0]-1), (0, 255, 255), 1)
-                cv.imshow('PiDog integrated V1 - bounding boxes',frame)
+                cv.imshow('PiDog integrated V1 - detection overlay',frame)
             key=cv.waitKey(1)&255
             if key in (ord('q'),27): break
             if key==32: self.stop()
@@ -528,6 +577,7 @@ def main():
                         help='Normalized initial alignment deadband; default .22')
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
+    parser.add_argument('--walk-preview',action='store_true',help='Experimental display-only YOLO during walking; may reduce performance')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     args=parser.parse_args()
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
@@ -565,6 +615,7 @@ def main():
         if ctl is not None:
             ctl.shutdown.set(); ctl.stop()
             if ctl.worker is not None: ctl.worker.join()
+            if ctl.preview_thread is not None: ctl.preview_thread.join()
         camera.close(); cv.destroyAllWindows()
         if dog is not None:
             dog.body_stop(); dog.close()
