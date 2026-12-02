@@ -386,6 +386,7 @@ class Controller:
         self.status = 'LISTENING'
         self.worker = None
         self.fault = False
+        self.intentional_stop = False
         self.commands = queue.Queue(maxsize=1)
         self.shutdown = threading.Event()
         self.busy = threading.Event()
@@ -694,32 +695,82 @@ class Controller:
             else:
                 self.dog.body_stop()
         except Exception as exc:
-            print('TASK STOPPED:', exc, '; inspect stance, press R to rearm.', flush=True)
-            self.fault = True
+            with self.lock:
+                if not (isinstance(exc, nav.BodyAbort) and str(exc) == 'Operator stop' and self.intentional_stop):
+                    self.intentional_stop = False
+                self.fault = True
+            print('TASK STOPPED:', exc, flush=True)
             voice.current_posture = 'unknown'
         finally:
-            self.dog.body_stop()
-            if nav.body_cancel.is_set():
-                self.dog.head_stop()
-                self.fault = True
-            self.status = 'STOPPED - R to rearm' if self.fault else 'LISTENING'
-            self.busy.clear()
+            try:
+                self.dog.body_stop()
+                if nav.body_cancel.is_set():
+                    self.dog.head_stop()
+            except Exception as exc:
+                with self.lock:
+                    self.fault = True
+                    self.intentional_stop = False
+                print('Motor cleanup fault:', exc, flush=True)
+            with self.lock:
+                if nav.body_cancel.is_set():
+                    self.fault = True
+                self.status = ('STOPPED - say Resume' if self.intentional_stop else 'FAULT - inspect, R to rearm') if self.fault else 'LISTENING'
+                self.busy.clear()
+            print(self.status, flush=True)
 
-    def stop(self):
+    def stop(self, intentional=False):
         with self.lock:
+            # A later voice stop must never downgrade an existing hardware fault.
+            self.intentional_stop = intentional and (not self.fault or self.intentional_stop)
             nav.body_cancel.set()
-            self.fault=True
+            self.fault = True
             while True:
                 try: self.commands.get_nowait()
                 except queue.Empty: break
+            if not self.busy.is_set():
+                self.status = 'STOPPED - say Resume' if self.intentional_stop else 'FAULT - inspect, R to rearm'
         print('STOP requested', flush=True)
+
+    def resume(self):
+        with self.lock:
+            if self.shutdown.is_set():
+                return
+            if self.busy.is_set():
+                print('Still stopping; say Resume again when stationary.', flush=True)
+                return
+            if not self.fault:
+                print('Already listening.', flush=True)
+                return
+            if not self.intentional_stop:
+                print('Safety fault: inspect robot and press R. Voice resume blocked.', flush=True)
+                return
+            try:
+                stationary = self.dog.is_legs_done() and self.dog.is_head_done()
+            except Exception as exc:
+                self.intentional_stop = False
+                print('Servo status fault:', exc, '; inspect and press R.', flush=True)
+                return
+            if not stationary:
+                print('Servos still busy; say Resume again when stationary.', flush=True)
+                return
+            nav.body_cancel.clear()
+            self.fault = False
+            self.intentional_stop = False
+            self.status = 'LISTENING'
+        print('VOICE RESUME: rearmed; waiting for a new command.', flush=True)
 
     def dispatch(self, command):
         if command in ('STOP','STAY'):
-            self.stop()
+            self.stop(intentional=True)
+            return
+        if command == 'RESUME':
+            self.resume()
             return
         with self.lock:
-            if self.busy.is_set() or self.fault or self.shutdown.is_set():
+            if self.fault:
+                print('Command ignored: say Resume.' if self.intentional_stop else 'Command ignored: safety fault; inspect and press R.', flush=True)
+                return
+            if self.busy.is_set() or self.shutdown.is_set():
                 return
             try: self.commands.put_nowait(command)
             except queue.Full: pass
@@ -772,6 +823,7 @@ class Controller:
             if key==ord('r') and not self.busy.is_set():
                 with self.lock:
                     self.fault=False
+                    self.intentional_stop=False
                     nav.body_cancel.clear()
                     self.status='LISTENING'
                 print('Rearmed after operator inspection',flush=True)
@@ -816,6 +868,9 @@ def main():
     voice.mic_device,voice.mic_rate=voice.find_microphone()
     model=YOLO(args.model,task='pose')
     speech=voice.Model(str(voice.MODEL_PATH))
+    # Extend the imported voice grammar only in this integrated program.
+    voice.COMMANDS['resume'] = 'RESUME'
+    voice.CONFIDENCE['RESUME'] = .85
     recognizer=voice.KaldiRecognizer(speech,voice.VOSK_RATE,json.dumps(list(voice.COMMANDS)+['[unk]']))
     recognizer.SetWords(True)
     cap=cv.VideoCapture(nav.CAMERA_DEVICE,cv.CAP_V4L2)
@@ -833,8 +888,8 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V8 (filtered range + two-event clap assist): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
-        print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
+        print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:
