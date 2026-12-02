@@ -108,6 +108,21 @@ class HeadingEstimate:
         self.previous, self.previous_rate = now, rate
 
 
+class RecallCloseStop(nav.BodyAbort):
+    """A measured close object ends recall, not a sensor fault."""
+
+
+def recall_range_guard(dog, limit, require_valid=False):
+    d = float(dog.read_distance())
+    if not math.isfinite(d) or not 2 <= d <= 400:
+        if require_valid:
+            raise nav.BodyAbort('Recall motion: invalid ultrasonic range; inspect and rearm')
+        return None
+    if d <= limit:
+        raise RecallCloseStop(f'Object detected at {d:.1f} cm (stop threshold {limit:.1f} cm)')
+    return d
+
+
 def heading_guided_forward(camera, bias, controller):
     """Range-protected gait cycles with stationary visual heading feedback."""
     dog = nav.my_dog
@@ -145,7 +160,7 @@ def heading_guided_forward(camera, bias, controller):
             near_since = None
             return False
         print(f'DEMO RANGE: {d:.1f} cm', flush=True)
-        if d <= nav.APPROACH_STOP_CM:
+        if d <= nav.APPROACH_STOP_CM + 15.0:
             return True
         now = time.monotonic()
         if confirmed_near <= nav.APPROACH_STOP_CM + 30 and d > confirmed_near + 30:
@@ -607,6 +622,31 @@ class Controller:
         return None
 
     def recall(self):
+        original_key = nav.body_key
+        original_clearance = nav.check_body_clearance
+        limit = nav.APPROACH_STOP_CM + 15.0
+        def guarded_key():
+            original_key()
+            recall_range_guard(self.dog, limit)
+        def guarded_clearance():
+            original_key()
+            return recall_range_guard(self.dog, limit, require_valid=True)
+        nav.body_key = guarded_key
+        nav.check_body_clearance = guarded_clearance
+        try:
+            return self.recall_impl()
+        except RecallCloseStop as exc:
+            self.dog.body_stop()
+            self.dog.head_stop()
+            original_key()
+            if not self.dog.is_legs_done() or not self.dog.is_head_done():
+                raise nav.BodyAbort('Close-object stop: servos not stationary; inspect and rearm') from exc
+            return f'{exc}; stopped safely; returning to listening'
+        finally:
+            nav.body_key = original_key
+            nav.check_body_clearance = original_clearance
+
+    def recall_impl(self):
         self.deadline = time.monotonic() + SEARCH_SECONDS
         self.status = 'STANDING / CALIBRATING'
         bias = nav.prepare_body()
@@ -927,7 +967,8 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V11 (stationary pose recovery): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Recall close-object stop: {args.stop_cm + 15:.1f} cm (includes 15 cm gait buffer).', flush=True)
+        print(f'Visual recall V12 (close-object stop in recall): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
