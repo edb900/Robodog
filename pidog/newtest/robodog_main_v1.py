@@ -15,21 +15,217 @@ import voice_commands_v7 as voice
 import body_alignment_v6 as nav
 
 ROOT = Path(__file__).resolve().parent
-MAX_SEARCH_TURNS = 26
+MAX_SEARCH_TURNS = 36
 MAX_ALIGN_TURNS = 8
 SEARCH_SECONDS = 120.0
+ALIGN_SECONDS = 45.0
+LEFT_PROBE_DEG = 45.0
+MAX_SEARCH_TRAVEL_DEG = 420.0
+SEARCH_OBSERVE_SECONDS = 1.5
 HEAD_SCAN = (0, 30, -30)
 ALIGN_ERROR = .22
 POSE_VOTES = 3
+HEADING_DEADBAND = 10.0
+MAX_HEADING_CORRECTIONS = 4
+MIN_TURN_CLEARANCE = 105.0
 
 
-def heading_decision(yaw, error):
+def heading_correction(heading, distance, stop_cm):
+    """Correct measured yaw only; never infer sideways translation from gyro."""
+    if not math.isfinite(heading) or abs(heading) > 35:
+        raise nav.BodyAbort('Approach: excessive or invalid heading drift')
+    if abs(heading) < HEADING_DEADBAND:
+        return 0
+    if not math.isfinite(distance) or distance < max(MIN_TURN_CLEARANCE, stop_cm + 60):
+        raise nav.BodyAbort('Approach: heading drift near obstacle; inspect and rearm')
+    return -1 if heading > 0 else 1
+
+
+class HeadingEstimate:
+    """Short-term relative yaw using the same calibrated gyro axis as V6."""
+    def __init__(self, bias):
+        self.bias = bias
+        self.angle = 0.0
+        self.previous = None
+        self.previous_rate = 0.0
+
+    def rate(self):
+        rate = (nav.gyro_rate() - self.bias) * nav.GYRO_SIGN
+        if not math.isfinite(rate) or abs(rate) > 300:
+            raise nav.BodyAbort('Approach: invalid gyro rate')
+        return rate
+
+    def begin(self):
+        self.previous_rate = self.rate()
+        self.previous = time.monotonic()
+
+    def sample(self):
+        now = time.monotonic()
+        rate = self.rate()
+        dt = now - self.previous
+        if not 0 <= dt <= .30:
+            raise nav.BodyAbort('Approach: gyro sample gap; inspect and rearm')
+        self.angle += .5 * (self.previous_rate + rate) * dt
+        self.previous, self.previous_rate = now, rate
+
+
+def heading_guided_forward(camera, bias):
+    """V6 range-only approach with bounded stationary heading correction.
+
+    The person stays stationary; all-around clearance must be supervised.
+    No pose gate is added during forward motion. Range is not identity.
+    """
+    dog = nav.my_dog
+    deadline = time.monotonic() + nav.DEMO_MAX_SECONDS
+    estimate = HeadingEstimate(bias)
+    corrections = 0
+    near_since = None
+    confirmed_near = float('inf')
+
+    def check():
+        nav.body_key()
+        now = time.monotonic()
+        if now >= deadline:
+            raise nav.BodyAbort('Demo approach time limit; inspect and rearm')
+        item, failed = camera.get()
+        if failed or item is None or now - item[1] > .8:
+            raise nav.BodyAbort('Demo approach: camera unavailable')
+        return now
+
+    def distance():
+        try:
+            d = float(dog.read_distance())
+        except Exception:
+            d = float('nan')
+        return d if math.isfinite(d) and 2 <= d <= 400 else None
+
+    def observe(d):
+        nonlocal near_since, confirmed_near
+        if d is None:
+            near_since = None
+            return False
+        print(f'DEMO RANGE: {d:.1f} cm', flush=True)
+        if d <= nav.APPROACH_STOP_CM:
+            return True
+        now = time.monotonic()
+        if confirmed_near <= nav.APPROACH_STOP_CM + 30 and d > confirmed_near + 30:
+            raise nav.BodyAbort('Demo approach: uncertain confirmed near-object range; inspect and rearm')
+        if d <= nav.APPROACH_STOP_CM + 30:
+            if near_since is None:
+                near_since = now
+            elif now - near_since >= nav.CLEARANCE_POLL_INTERVAL:
+                confirmed_near = min(confirmed_near, d)
+        else:
+            if near_since is not None and not math.isfinite(confirmed_near):
+                print('DEMO: isolated above-stop near echo; monitoring range', flush=True)
+            near_since = None
+        return False
+
+    def stopping():
+        print('DEMO: STOPPING DISTANCE REACHED', flush=True)
+        return 'Stopping distance reached'
+
+    try:
+        check()
+        dog.body_stop()
+        dog.head_stop()
+        dog.head_move([[0, 0, 0]], immediately=True, speed=nav.HEAD_SPEED)
+        while not dog.is_head_done():
+            check()
+            time.sleep(.02)
+        nav.current_yaw = nav.current_pitch = 0.0
+        time.sleep(.2)
+        for cycle in range(nav.DEMO_MAX_CYCLES):
+            while True:
+                count = 0
+                ranges = []
+                wait_until = time.monotonic() + 4.0
+                while count < nav.CLEARANCE_CONFIRMATIONS:
+                    now = check()
+                    d = distance()
+                    if observe(d):
+                        return stopping()
+                    if d is not None and d >= nav.APPROACH_STOP_CM + 15:
+                        count += 1
+                        ranges.append(d)
+                    else:
+                        count = 0
+                        ranges.clear()
+                    if now >= wait_until:
+                        raise nav.BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
+                    if count < nav.CLEARANCE_CONFIRMATIONS:
+                        time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                check()
+                if not dog.is_legs_done() or not dog.is_head_done():
+                    raise nav.BodyAbort('Demo approach: servos busy')
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None or d < nav.APPROACH_STOP_CM + 15:
+                    raise nav.BodyAbort('Demo approach: clearance changed before gait')
+                direction = heading_correction(estimate.angle, min(ranges + [d]), nav.APPROACH_STOP_CM)
+                if not direction:
+                    break
+                if corrections >= MAX_HEADING_CORRECTIONS:
+                    raise nav.BodyAbort('Approach: heading correction limit; inspect and rearm')
+                corrections += 1
+                print(f'HEADING CORRECTION: {"LEFT" if direction < 0 else "RIGHT"} (drift {estimate.angle:+.1f} deg)', flush=True)
+                # Reuse measured full turn gait only while stationary and far from obstacles.
+                # The forward-facing ultrasonic cannot protect the sides: supervised only.
+                rotation = nav.turn_body_cycle(direction, bias, camera)
+                estimate.angle += rotation
+                print(f'HEADING AFTER CORRECTION: {estimate.angle:+.1f} deg', flush=True)
+                check()
+                # Repeat full stationary range verification after the heading changes.
+            check()
+            print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
+            estimate.begin()
+            gait_start = time.monotonic()
+            dog.do_action('forward', step_count=1, speed=nav.BODY_TURN_SPEED, pitch_comp=0)
+            while True:
+                now = check()
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None:
+                    raise nav.BodyAbort('Demo approach: invalid range during gait; inspect stance and rearm')
+                estimate.sample()
+                if dog.is_legs_done():
+                    break
+                if now - gait_start > nav.BODY_TURN_TIMEOUT:
+                    raise nav.BodyAbort('Demo approach: gait timeout')
+                time.sleep(.05)
+            # Include the brief settling interval in the heading estimate.
+            settle_until = time.monotonic() + .15
+            while time.monotonic() < settle_until:
+                check()
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None:
+                    raise nav.BodyAbort('Demo approach: invalid range during settling')
+                estimate.sample()
+                time.sleep(.03)
+            print(f'Forward cycle completed; heading drift {estimate.angle:+.1f} deg', flush=True)
+        raise nav.BodyAbort('Demo approach cycle limit; inspect and rearm')
+    finally:
+        dog.body_stop()
+
+
+
+def heading_decision(yaw, error, tolerance=ALIGN_ERROR):
     # Calibrated servo sign: negative head yaw looks right.
     if abs(yaw) > 1:
         return 1 if yaw * nav.YAW_SIGN > 0 else -1
-    if abs(error) > ALIGN_ERROR:
+    if abs(error) > tolerance:
         return 1 if error > 0 else -1
     return 0
+
+
+def search_direction(relative_heading, sweeping_right):
+    """Probe left briefly, then sweep right from the measured left endpoint."""
+    sweeping_right = sweeping_right or relative_heading <= -LEFT_PROBE_DEG
+    return (1 if sweeping_right else -1), sweeping_right
 
 
 class DetectionOnly:
@@ -61,7 +257,7 @@ class Controller:
     def check(self):
         nav.body_key()
         if self.shutdown.is_set() or time.monotonic() >= self.deadline:
-            raise nav.BodyAbort('Task canceled or search timeout')
+            raise nav.BodyAbort('Task canceled' if self.shutdown.is_set() else 'Recall phase timeout')
         item, failed = self.camera.get()
         if failed or item is None or time.monotonic() - item[1] > .8:
             raise nav.BodyAbort('Camera unavailable')
@@ -78,6 +274,21 @@ class Controller:
         nav.current_yaw, nav.current_pitch = yaw, 0.0
         return time.monotonic() + .15
 
+    def show_detections(self, frame, people, captured):
+        """Publish annotated inference frame; never run inference in the GUI."""
+        image = frame.copy()
+        for person in people:
+            x1, y1, x2, y2 = map(int, person['box'])
+            strong = person['body_ok']
+            color = (0, 255, 0) if strong else (0, 165, 255)
+            cv.rectangle(image, (x1, y1), (x2, y2), color, 2)
+            label = f"{person['source']} {person['confidence']:.2f} " + ('POSE OK' if strong else 'HOLD')
+            nav.draw_text(image, label, (max(0, x1), max(75, y1-7)), color)
+            if person['position'] is not None:
+                point = tuple(map(int, person['position']))
+                cv.circle(image, point, 6, (255, 255, 0), 2)
+        self.preview = (captured, image)
+
     def observe(self, after, seconds=2.5):
         """Verify spatially consistent strong poses, not transient tracker IDs."""
         end = time.monotonic() + seconds
@@ -92,6 +303,7 @@ class Controller:
                 continue
             self.last_frame = seq
             people = nav.detect_people(self.detector, frame)
+            self.show_detections(frame, people, captured)
             self.check()
             attempts += 1
             if len(people) > 1:
@@ -103,7 +315,7 @@ class Controller:
                 continue
             person = people[0]
             x = float(person['position'][0]); width = frame.shape[1]
-            error = (x-width*(.5+nav.CENTER_OFFSET_X))/(width/2)
+            error = (x-width*(.5+self.args.forward_offset_x))/(width/2)
             strong += 1
             votes = votes+1 if previous is not None and abs(error-previous) <= .25 else 1
             previous = error
@@ -119,7 +331,10 @@ class Controller:
         bias = nav.prepare_body()
         voice.current_posture = 'standing'
         voice.last_head_pitch = 0
-        self.check()
+        # Preparation does not consume the search budget.
+        search_deadline = time.monotonic() + SEARCH_SECONDS
+        self.deadline = search_deadline
+        alignment_deadline = None
         def scan():
             self.status = 'HEAD SEARCH'
             for yaw in HEAD_SCAN:
@@ -128,37 +343,59 @@ class Controller:
                     return candidate
             return None
         candidate = scan()
-        search_turns, align_turns, swept = 0, 0, 0.0
+        search_turns = align_turns = 0
+        relative_heading = travel = 0.0
+        sweeping_right = False
+        left_endpoint = None
         while True:
             self.check()
-            if candidate is not None:
-                direction = heading_decision(nav.current_yaw, candidate)
+            searching = candidate is None
+            if not searching:
+                if alignment_deadline is None:
+                    alignment_deadline = time.monotonic() + ALIGN_SECONDS
+                    self.deadline = alignment_deadline
+                    print('PERSON FOUND: separate alignment budget started', flush=True)
+                direction = heading_decision(nav.current_yaw, candidate, self.args.align_error)
                 if direction == 0:
                     self.status = 'APPROACHING'
                     print('RECALL: aligned; starting range-guided approach', flush=True)
                     self.deadline = float('inf')
-                    return nav.demo_forward(self.camera)
+                    return (nav.demo_forward(self.camera) if self.args.legacy_straight
+                            else heading_guided_forward(self.camera, bias))
                 if align_turns >= MAX_ALIGN_TURNS:
                     raise nav.BodyAbort('Alignment turn limit; no forward movement')
                 align_turns += 1
                 self.status = 'ALIGNING RIGHT' if direction > 0 else 'ALIGNING LEFT'
             else:
-                if search_turns >= MAX_SEARCH_TURNS or swept >= 360:
+                # Never start another search sweep after losing an acquired person.
+                # One bounded stationary head scan is attempted below after alignment turns.
+                if alignment_deadline is not None:
+                    self.head(0)
+                    return 'Person lost during alignment; no forward movement'
+                if (search_turns >= MAX_SEARCH_TURNS or travel >= MAX_SEARCH_TRAVEL_DEG
+                        or (left_endpoint is not None and relative_heading-left_endpoint >= 360)):
                     self.head(0)
                     return 'Person not found; no forward movement'
-                # No reliable acoustic bearing: choose a left-first sweep.
-                direction = -1
+                direction, sweeping_right = search_direction(relative_heading, sweeping_right)
+                if sweeping_right and left_endpoint is None:
+                    left_endpoint = relative_heading
+                    print('SEARCH: left probe complete; sweeping RIGHT', flush=True)
                 search_turns += 1
-                self.status = 'BODY SEARCH LEFT'
-            searching = candidate is None
+                self.status = 'BODY SEARCH RIGHT' if direction > 0 else 'BODY SEARCH LEFT'
             self.head(0)
             self.check()
             print(self.status, flush=True)
             rotation = nav.turn_body_cycle(direction, bias, self.camera)
             if searching:
-                swept += abs(rotation)
-            candidate = self.observe(self.head(0))
-            if candidate is None and (not searching or search_turns % 3 == 0):
+                relative_heading += rotation
+                travel += abs(rotation)
+                print(f'SEARCH HEADING: {relative_heading:+.1f} deg; travel {travel:.1f} deg', flush=True)
+            candidate = self.observe(self.head(0), seconds=SEARCH_OBSERVE_SECONDS if searching else 2.5)
+            # At the left probe boundary, inspect both sides before reversing.
+            # On the right sweep, use head scans less often to save time.
+            if candidate is None and (not searching or
+                    (not sweeping_right and relative_heading <= -LEFT_PROBE_DEG) or
+                    search_turns % 5 == 0):
                 candidate = scan()
 
     def posture(self, action, pitch, speed, name):
@@ -247,10 +484,17 @@ class Controller:
             item, failed = self.camera.get()
             if failed: raise RuntimeError('Camera failed')
             if item is not None:
-                frame=item[2].copy()
+                preview = self.preview
+                show_pose = (preview is not None and self.busy.is_set()
+                             and time.monotonic() - preview[0] <= .6
+                             and self.status in ('HEAD SEARCH', 'BODY SEARCH LEFT', 'BODY SEARCH RIGHT',
+                                                 'ALIGNING LEFT', 'ALIGNING RIGHT'))
+                frame = (preview[1] if show_pose else item[2]).copy()
                 cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
                 cv.putText(frame,'SPACE stop | R rearm | Q quit',(10,55),cv.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
-                cv.imshow('PiDog integrated V1 - improved search',frame)
+                center = int(frame.shape[1] * (.5 + self.args.forward_offset_x))
+                cv.line(frame, (center, 65), (center, frame.shape[0]-1), (0, 255, 255), 1)
+                cv.imshow('PiDog integrated V1 - bounding boxes',frame)
             key=cv.waitKey(1)&255
             if key in (ord('q'),27): break
             if key==32: self.stop()
@@ -278,8 +522,18 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--model',default=str(ROOT/'yolov8n-pose_ncnn_model'))
     parser.add_argument('--stop-cm',type=float,default=45)
+    parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
+                        help='Horizontal camera alignment offset as fraction of frame width')
+    parser.add_argument('--align-error',type=float,default=ALIGN_ERROR,
+                        help='Normalized initial alignment deadband; default .22')
+    parser.add_argument('--legacy-straight',action='store_true',
+                        help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     args=parser.parse_args()
+    if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
+        parser.error('--forward-offset-x must be between -.25 and .25')
+    if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
+        parser.error('--align-error must be between .12 and .30')
     if not math.isfinite(args.stop_cm) or not 45<=args.stop_cm<=150: parser.error('Use 45–150 cm for this new integration')
     if not callable(getattr(nav,'demo_forward',None)): parser.error('Install the working V6 demo approach file first')
     voice.ENABLE_RGB=False; voice.rgb_available=False
@@ -303,7 +557,9 @@ def main():
         input('Inspect stance and area, then press Enter: ')
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
-        print('Improved search: left-first, ID-independent pose verification. Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
+        print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
+        print(f'Heading correction V1: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:
