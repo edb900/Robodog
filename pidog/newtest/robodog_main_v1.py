@@ -33,7 +33,11 @@ MIN_TURN_CLEARANCE = 105.0
 MAX_CONSECUTIVE_RECOVERIES = 3
 MAX_TOTAL_RECOVERIES = 6
 RECOVERY_SETTLE_SECONDS = .25
-CLAP_WAIT_SECONDS = 5.0
+CLAP_WAIT_SECONDS = 8.0
+CLAP_QUIET_SECONDS = 0.8
+CLAP_MIN_GAP = 0.65
+CLAP_MAX_GAP = 3.0
+CLAP_ANGLE_TOLERANCE = 35.0
 CLAP_FRONT_TOLERANCE = 25.0
 
 
@@ -503,36 +507,63 @@ class Controller:
         return None
 
     def clap_hint(self):
-        """Fresh sound-direction event, used only as a search hint.
-
-        Keep V7 speech listening on its existing USB stream. The direction
-        module alone cannot distinguish a clap from another loud sound.
-        """
+        """Two separate, consistent sound events; not an acoustic clap classifier."""
         self.head(0)
         self.dog.body_stop()
         if voice.ears is None:
             print('CLAP: direction sensor unavailable; camera search', flush=True)
             return None
-        self.status = 'CLAP NOW - waiting for direction'
+        self.status = 'CLAP - settling / clearing sensor'
         try:
+            # Drain latched events and require a quiet period after the head stops.
             voice.reset_sound_sensor()
-            print('CLAP NOW: clap once; waiting up to 5 seconds.', flush=True)
+            quiet_since = time.monotonic()
+            quiet_deadline = quiet_since + 3.0
+            while time.monotonic() < quiet_deadline:
+                self.check()
+                if voice.ears.isdetected():
+                    voice.ears.read()
+                    quiet_since = time.monotonic()
+                if time.monotonic() - quiet_since >= CLAP_QUIET_SECONDS:
+                    break
+                time.sleep(.02)
+            else:
+                print('CLAP: background noise; using camera search', flush=True)
+                return None
+            voice.reset_sound_sensor()
+            self.status = 'CLAP NOW - twice, one second apart'
+            print('CLAP NOW: clap twice, about one second apart; waiting up to 8 seconds.', flush=True)
             end = time.monotonic() + CLAP_WAIT_SECONDS
+            first = None
             while time.monotonic() < end:
                 self.check()
+                now = time.monotonic()
+                if first is not None and now-first[0] > CLAP_MAX_GAP:
+                    first = None
+                    print('CLAP: first event expired; waiting for a new pair', flush=True)
                 if voice.ears.isdetected():
                     raw = float(voice.ears.read())
                     if math.isfinite(raw) and 0 <= raw < 360:
                         angle = voice.calibrated_angle(raw)
-                        print(f'SOUND HINT: raw {raw:.0f} deg; heading {angle:+.1f} deg', flush=True)
-                        return angle
-                    voice.reset_sound_sensor()
+                        if first is None:
+                            first = (now, angle)
+                            print(f'CLAP CANDIDATE 1/2: {angle:+.1f} deg; waiting for second', flush=True)
+                        elif now-first[0] >= CLAP_MIN_GAP:
+                            delta = (angle-first[1]+180)%360-180
+                            if abs(delta) <= CLAP_ANGLE_TOLERANCE:
+                                hint = (first[1]+delta/2+180)%360-180
+                                print(f'SOUND HINT CONFIRMED: two events; heading {hint:+.1f} deg', flush=True)
+                                return hint
+                            print('CLAP: inconsistent directions; discarding pair', flush=True)
+                            first = None
+                    else:
+                        voice.reset_sound_sensor()
                 time.sleep(.02)
         except nav.BodyAbort:
             raise
         except Exception as exc:
             print(f'CLAP sensor error: {exc}; using camera search', flush=True)
-        print('CLAP: no usable direction; using camera search', flush=True)
+        print('CLAP: no confirmed pair; using camera search', flush=True)
         return None
 
     def recall(self):
@@ -769,7 +800,7 @@ def main():
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
-    parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use a fresh sound-direction event when camera search fails')
+    parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     args=parser.parse_args()
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
@@ -802,7 +833,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V7 (filtered range + clap assist): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V8 (filtered range + two-event clap assist): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
