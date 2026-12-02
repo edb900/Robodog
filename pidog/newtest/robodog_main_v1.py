@@ -23,7 +23,7 @@ LEFT_PROBE_DEG = 45.0
 MAX_SEARCH_TRAVEL_DEG = 420.0
 SEARCH_OBSERVE_SECONDS = 1.5
 HEAD_SCAN = (0, 30, -30)
-ALIGN_ERROR = .22
+ALIGN_ERROR = .15
 POSE_VOTES = 3
 HEADING_DEADBAND = 10.0
 MAX_HEADING_CORRECTIONS = 6
@@ -176,8 +176,40 @@ def heading_guided_forward(camera, bias, controller):
                     # Vision establishes a new reference, not the previous body heading.
                     estimate.angle = 0.0
                     break
-                if min(ranges + [d]) < max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60):
-                    raise nav.BodyAbort('Approach: person off-center near obstacle; no turn')
+                # A noisy earlier sample is not a reason to turn blindly or to
+                # give up immediately. Hold still and require a new clear window.
+                controller.status = 'CHECKING TURN CLEARANCE'
+                turn_limit = max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60)
+                clear_count = 0
+                clear_until = time.monotonic() + 4.0
+                while clear_count < nav.CLEARANCE_CONFIRMATIONS:
+                    check()
+                    d = distance()
+                    if observe(d):
+                        return stopping()
+                    if d is not None and d >= turn_limit:
+                        clear_count += 1
+                    else:
+                        clear_count = 0
+                    if time.monotonic() >= clear_until:
+                        raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
+                    if clear_count < nav.CLEARANCE_CONFIRMATIONS:
+                        time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                # Reverify the person after waiting; never turn on a stale pose.
+                controller.status = 'VISUAL ALIGNMENT'
+                error = controller.observe(time.monotonic(), seconds=2.5)
+                check()
+                if error is None:
+                    raise nav.BodyAbort('Approach: person lost during clearance check')
+                direction = heading_decision(0, error, controller.args.align_error)
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if not direction:
+                    # Return through normal clearance checks before forward gait.
+                    continue
+                if d is None or d < turn_limit:
+                    raise nav.BodyAbort('Approach: turn clearance changed; no turn')
                 if corrections >= MAX_HEADING_CORRECTIONS:
                     raise nav.BodyAbort('Approach: visual correction limit; inspect and rearm')
                 corrections += 1
@@ -617,7 +649,7 @@ def main():
     parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
                         help='Horizontal camera alignment offset as fraction of frame width')
     parser.add_argument('--align-error',type=float,default=ALIGN_ERROR,
-                        help='Normalized initial alignment deadband; default .22')
+                        help='Normalized initial alignment deadband; default .15')
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
@@ -651,7 +683,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual gait correction V2: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V3: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
