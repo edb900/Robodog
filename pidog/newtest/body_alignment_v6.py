@@ -132,6 +132,9 @@ AUTO_RECOVER_TURNS = False
 SUPERVISED_TURNS = False
 AUTO_REACQUIRE_TURNS = False
 AUTO_REACQUIRE_APPROACH = False
+DEMO_APPROACH = False
+DEMO_MAX_SECONDS = 25.0
+DEMO_MAX_CYCLES = 16
 APPROACH_LOSS_TIMEOUT = 5.0
 APPROACH_ALIGN_ERROR = 0.22  # normalized horizontal error with neutral head
 APPROACH_STOP_CM = 45.0
@@ -947,6 +950,98 @@ def forward_cycle(camera):
     return None
 
 
+def demo_forward(camera):
+    """Operator-aligned straight approach; no pose-ID gate after launch.
+
+    Range is not identity. Never follow a moving person around corners.
+    An invalid echo during a gait stops immediately; no blind restart.
+    """
+    global current_yaw, current_pitch
+    deadline = time.monotonic() + DEMO_MAX_SECONDS
+    def check():
+        body_key()
+        now = time.monotonic()
+        if now >= deadline:
+            raise BodyAbort('Demo approach time limit; inspect and rearm')
+        item, failed = camera.get()
+        if failed or item is None or now - item[1] > .8:
+            raise BodyAbort('Demo approach: camera unavailable')
+        return now
+    def distance():
+        try:
+            d = float(my_dog.read_distance())
+        except Exception:
+            d = float('nan')
+        return d if math.isfinite(d) and 2 <= d <= 400 else None
+    closest = float('inf')
+    def observe(d):
+        nonlocal closest
+        if d is None:
+            return False
+        print(f'DEMO RANGE: {d:.1f} cm', flush=True)
+        if d <= APPROACH_STOP_CM:
+            return True
+        if closest <= APPROACH_STOP_CM + 30 and d > closest + 30:
+            raise BodyAbort('Demo approach: uncertain near-object range; inspect and rearm')
+        closest = min(closest, d)
+        return False
+    try:
+        check()
+        my_dog.body_stop()
+        my_dog.head_stop()
+        my_dog.head_move([[0, 0, 0]], immediately=True, speed=HEAD_SPEED)
+        while not my_dog.is_head_done():
+            check()
+            time.sleep(.02)
+        current_yaw = current_pitch = 0.0
+        time.sleep(.2)
+        for cycle in range(DEMO_MAX_CYCLES):
+            # Revalidate at rest. No movement during missing echoes.
+            count = 0
+            wait_until = time.monotonic() + 4.0
+            while count < CLEARANCE_CONFIRMATIONS:
+                now = check()
+                d = distance()
+                if observe(d):
+                    print('DEMO: STOPPING DISTANCE REACHED', flush=True)
+                    return 'Stopping distance reached'
+                count = count + 1 if d is not None and d >= APPROACH_STOP_CM + 15 else 0
+                if now >= wait_until:
+                    raise BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
+                if count < CLEARANCE_CONFIRMATIONS:
+                    time.sleep(CLEARANCE_POLL_INTERVAL)
+            check()
+            if not my_dog.is_legs_done() or not my_dog.is_head_done():
+                raise BodyAbort('Demo approach: servos busy')
+            # Take a final range reading before issuing motion.
+            d = distance()
+            if observe(d):
+                return 'Stopping distance reached'
+            if d is None or d < APPROACH_STOP_CM + 15:
+                raise BodyAbort('Demo approach: clearance changed before gait')
+            print(f'FORWARD GAIT START {cycle + 1}/{DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
+            my_dog.do_action('forward', step_count=1, speed=BODY_TURN_SPEED, pitch_comp=0)
+            gait_start = time.monotonic()
+            while True:
+                now = check()
+                d = distance()
+                if observe(d):
+                    print('DEMO: STOPPING DISTANCE REACHED', flush=True)
+                    return 'Stopping distance reached'
+                if d is None:
+                    raise BodyAbort('Demo approach: invalid range during gait; inspect stance and rearm')
+                if my_dog.is_legs_done():
+                    break
+                if now - gait_start > BODY_TURN_TIMEOUT:
+                    raise BodyAbort('Demo approach: gait timeout')
+                time.sleep(.05)
+            print('Forward cycle completed; checking distance again.', flush=True)
+            time.sleep(.15)
+        raise BodyAbort('Demo approach cycle limit; inspect and rearm')
+    finally:
+        my_dog.body_stop()
+
+
 class TurnReacquisition:
     """Three fresh, unambiguous strong pose frames before authorizing a new ID."""
     def __init__(self):
@@ -994,7 +1089,7 @@ def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
     global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
-    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, AUTO_REACQUIRE_APPROACH, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
+    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, AUTO_REACQUIRE_APPROACH, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance, DEMO_APPROACH
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -1007,11 +1102,17 @@ def configure():
     parser.add_argument('--supervised-turns', action='store_true', help='Operator must verify all-around clearance: bypass ultrasonic gate for standing/rotation only')
     parser.add_argument('--auto-reacquire-turns', action='store_true', help='Supervised single-person testing: automatically accept one strongly validated person after three fresh frames; forward disabled until C confirms current ID')
     parser.add_argument('--auto-reacquire-approach', action='store_true', help='Supervised single-person room only: retain approach across brief ID changes after fresh strong pose confirmation; not owner recognition')
+    parser.add_argument('--demo-approach', action='store_true', help='Supervised straight recall: visually align body before G; range-only walking after launch')
     parser.add_argument('--stop-cm', type=float, default=45.0, help='Forward stop threshold (minimum 30 cm); actual stopping distance is not guaranteed')
     args = parser.parse_args()
     if not math.isfinite(args.stop_cm) or not 30 <= args.stop_cm <= 150:
         parser.error('--stop-cm must be 30 to 150')
     SUPERVISED_TURNS = args.supervised_turns
+    DEMO_APPROACH = args.demo_approach
+    if DEMO_APPROACH and (not SUPERVISED_TURNS or not args.auto_reacquire_turns):
+        parser.error("--demo-approach requires --supervised-turns and --auto-reacquire-turns")
+    if DEMO_APPROACH:
+        print("DEMO MODE: visually align robot body and clear straight path before G. Remain stationary; range is not person recognition.", flush=True)
     AUTO_REACQUIRE_TURNS = args.auto_reacquire_turns
     AUTO_REACQUIRE_APPROACH = args.auto_reacquire_approach
     if AUTO_REACQUIRE_APPROACH and not AUTO_REACQUIRE_TURNS:
@@ -1054,7 +1155,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - persistent approach")
+    print("    PIDOG BODY ALIGNMENT V6 - supervised demo approach")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1148,6 +1249,8 @@ def main():
         print("SPACE - Pause/disarm motion; Q - Quit")
         print("Body turning starts OFF; G toggles supervised forward approach after B. SPACE stops.")
         print("Lower-body-only initial targets require C before turning; pair-only poses are head-only.")
+        if DEMO_APPROACH:
+            print("DEMO G: after B and C, visually verify straight body heading and clear path; press G once. SPACE stops.")
         print("\nAutomatic tracking starts PAUSED.")
         while True:
             # ==================================
@@ -1191,6 +1294,8 @@ def main():
                     body_stop_reason = "Operator stop"
                 elif exc is not None:
                     print(f"Body {kind} failed: {exc}", flush=True)
+                    if kind == "demo":
+                        tracking_enabled = False
                     if kind == "turn" and isinstance(exc, InterruptedRange):
                         body_cycles += 1  # interrupted attempts also consume burst budget
                         if exc.gait_done and exc.rotation * body_direction >= 2 and not clearance.fault:
@@ -1227,6 +1332,12 @@ def main():
                     body_bias = value
                     # Keep original target lock and burst budget. Fresh pose required.
                     print('Recovery stand complete; waiting for original target and clearance.', flush=True)
+                elif kind == "demo":
+                    body_enabled = False
+                    follow_enabled = False
+                    body_stop_reason = str(value)
+                    tracking_enabled = False
+                    print(f'DEMO COMPLETE: {value}; inspect stance before pressing B.', flush=True)
                 elif kind == "forward":
                     approach_clearance.reset()
                     print("Forward cycle completed; rechecking target and clearance.", flush=True)
@@ -1264,7 +1375,7 @@ def main():
                 fresh_after = now + SETTLE_AFTER_MOVE
             eligible = (not busy and not waiting_for_servo and captured >= fresh_after
                         and now - captured <= MAX_FRAME_AGE)
-            inferred = busy or eligible or not SKIP_BUSY_INFERENCE
+            inferred = (busy or eligible or not SKIP_BUSY_INFERENCE) and not (busy and worker.kind == "demo")
             if inferred:
                 began = time.monotonic()
                 people = detect_people(model, frame)
@@ -1859,7 +1970,7 @@ def main():
             # DISPLAY SYSTEM INFORMATION
             # ==================================
             if worker.busy:
-                body_status = {"prepare": "ARMING", "recover": "RECOVERING STANCE", "turn": "TURNING", "forward": "FORWARD"}[worker.kind]
+                body_status = {"prepare": "ARMING", "recover": "RECOVERING STANCE", "turn": "TURNING", "forward": "FORWARD", "demo": "DEMO WALKING"}[worker.kind]
                 if worker.kind == 'prepare':
                     body_status += ' | ' + clearance.status
                 action = body_status + " - SPACE STOPS"
@@ -1970,7 +2081,7 @@ def main():
             # DISPLAY CAMERA WINDOW
             # ==================================
             cv.imshow(
-                "PiDog Body Alignment V6 - Persistent Approach",
+                "PiDog Body Alignment V6 - Demo Approach",
                 frame
             )
             # ==================================
@@ -2000,7 +2111,20 @@ def main():
                 body_stop_reason = "Operator stop"
                 print("All tracking paused; body disarmed.")
             elif key == ord("g"):
-                if (body_enabled and tracking_enabled and AUTO_REACQUIRE_TURNS
+                if DEMO_APPROACH:
+                    if (body_enabled and tracking_enabled and manually_confirmed_id is not None
+                            and manually_confirmed_id == locked_body_id == target_id
+                            and time.monotonic() - last_target_seen <= .5
+                            and body_verified_frames >= HUMAN_CONFIRMATIONS):
+                        # G is explicit operator approval of straight body heading.
+                        # No autonomous steering or ID checks after this point.
+                        follow_enabled = False
+                        tracking_enabled = False
+                        print('DEMO: straight approach authorized; SPACE stops.', flush=True)
+                        worker.start('demo', demo_forward, camera)
+                    else:
+                        print('DEMO G blocked: B, visually align body, C, wait for pose verification, then G.', flush=True)
+                elif (body_enabled and tracking_enabled and AUTO_REACQUIRE_TURNS
                         and not follow_enabled and (manually_confirmed_id is None or manually_confirmed_id != locked_body_id)):
                     print("Forward blocked: visually confirm current person with C, then G.", flush=True)
                 elif body_enabled and tracking_enabled:
