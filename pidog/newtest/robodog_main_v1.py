@@ -26,7 +26,7 @@ HEAD_SCAN = (0, 30, -30)
 ALIGN_ERROR = .22
 POSE_VOTES = 3
 HEADING_DEADBAND = 10.0
-MAX_HEADING_CORRECTIONS = 4
+MAX_HEADING_CORRECTIONS = 6
 MIN_TURN_CLEARANCE = 105.0
 
 
@@ -69,14 +69,10 @@ class HeadingEstimate:
         self.previous, self.previous_rate = now, rate
 
 
-def heading_guided_forward(camera, bias):
-    """V6 range-only approach with bounded stationary heading correction.
-
-    The person stays stationary; all-around clearance must be supervised.
-    No pose gate is added during forward motion. Range is not identity.
-    """
+def heading_guided_forward(camera, bias, controller):
+    """Range-protected gait cycles with stationary visual heading feedback."""
     dog = nav.my_dog
-    deadline = time.monotonic() + nav.DEMO_MAX_SECONDS
+    deadline = time.monotonic() + 60.0
     estimate = HeadingEstimate(bias)
     corrections = 0
     near_since = None
@@ -163,22 +159,36 @@ def heading_guided_forward(camera, bias):
                     return stopping()
                 if d is None or d < nav.APPROACH_STOP_CM + 15:
                     raise nav.BodyAbort('Demo approach: clearance changed before gait')
-                direction = heading_correction(estimate.angle, min(ranges + [d]), nav.APPROACH_STOP_CM)
-                if not direction:
-                    break
-                if corrections >= MAX_HEADING_CORRECTIONS:
-                    raise nav.BodyAbort('Approach: heading correction limit; inspect and rearm')
-                corrections += 1
-                print(f'HEADING CORRECTION: {"LEFT" if direction < 0 else "RIGHT"} (drift {estimate.angle:+.1f} deg)', flush=True)
-                # Reuse measured full turn gait only while stationary and far from obstacles.
-                # The forward-facing ultrasonic cannot protect the sides: supervised only.
-                rotation = nav.turn_body_cycle(direction, bias, camera)
-                estimate.angle += rotation
-                print(f'HEADING AFTER CORRECTION: {estimate.angle:+.1f} deg', flush=True)
+                # Pause preview inference while obtaining fresh stationary pose votes.
+                controller.status = 'VISUAL ALIGNMENT'
+                error = controller.observe(time.monotonic(), seconds=2.5)
                 check()
-                # Repeat full stationary range verification after the heading changes.
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None or d < nav.APPROACH_STOP_CM + 15:
+                    raise nav.BodyAbort('Approach: clearance unavailable after vision check')
+                if error is None:
+                    raise nav.BodyAbort('Approach: person lost; no further forward movement')
+                direction = heading_decision(0, error, controller.args.align_error)
+                print(f'VISUAL CHECK: error {error:+.2f}', flush=True)
+                if not direction:
+                    # Vision establishes a new reference, not the previous body heading.
+                    estimate.angle = 0.0
+                    break
+                if min(ranges + [d]) < max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60):
+                    raise nav.BodyAbort('Approach: person off-center near obstacle; no turn')
+                if corrections >= MAX_HEADING_CORRECTIONS:
+                    raise nav.BodyAbort('Approach: visual correction limit; inspect and rearm')
+                corrections += 1
+                controller.status = 'VISUAL CORRECTION LEFT' if direction < 0 else 'VISUAL CORRECTION RIGHT'
+                print(controller.status, flush=True)
+                nav.turn_body_cycle(direction, bias, camera)
+                check()
+                # Repeat clearance and fresh pose checks after every correction.
             check()
             print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
+            controller.status = 'APPROACHING'
             estimate.begin()
             gait_start = time.monotonic()
             dog.do_action('forward', step_count=1, speed=nav.BODY_TURN_SPEED, pitch_comp=0)
@@ -190,6 +200,8 @@ def heading_guided_forward(camera, bias):
                 if d is None:
                     raise nav.BodyAbort('Demo approach: invalid range during gait; inspect stance and rearm')
                 estimate.sample()
+                if abs(estimate.angle) > 35:
+                    raise nav.BodyAbort('Approach: excessive gait rotation')
                 if dog.is_legs_done():
                     break
                 if now - gait_start > nav.BODY_TURN_TIMEOUT:
@@ -205,6 +217,8 @@ def heading_guided_forward(camera, bias):
                 if d is None:
                     raise nav.BodyAbort('Demo approach: invalid range during settling')
                 estimate.sample()
+                if abs(estimate.angle) > 35:
+                    raise nav.BodyAbort('Approach: excessive gait rotation')
                 time.sleep(.03)
             print(f'Forward cycle completed; heading drift {estimate.angle:+.1f} deg', flush=True)
         raise nav.BodyAbort('Demo approach cycle limit; inspect and rearm')
@@ -236,7 +250,30 @@ class DetectionOnly:
     def track(self, frame, **kwargs):
         kwargs.pop('persist', None)
         kwargs.pop('tracker', None)
-        return self.model.predict(frame, **kwargs)
+        self.results = self.model.predict(frame, **kwargs)
+        return self.results
+
+    def detect(self, frame):
+        people = nav.detect_people(self, frame)
+        poses = []
+        for result in self.results:
+            if result.boxes is None:
+                continue
+            kp = result.keypoints
+            xy = kp.xy.cpu().numpy() if kp is not None else None
+            conf = kp.conf.cpu().numpy() if kp is not None and kp.conf is not None else None
+            for i in range(len(result.boxes)):
+                pose = {}
+                if xy is not None and conf is not None and i < len(xy) and i < len(conf):
+                    for j in range(min(17, len(xy[i]), len(conf[i]))):
+                        if nav.valid_keypoint(xy[i], conf[i], j):
+                            x, y = map(int, xy[i][j])
+                            if 0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]:
+                                pose[j] = (x, y)
+                poses.append(pose)
+        for person, pose in zip(people, poses):
+            person['skeleton'] = pose
+        return people
 
 
 class Controller:
@@ -265,7 +302,7 @@ class Controller:
     def preview_loop(self):
         """Display-only detection while idle, optionally during straight approach."""
         last = -1
-        while not self.shutdown.wait(.45):
+        while not self.shutdown.wait(.70):
             phase = ('IDLE' if not self.busy.is_set() else
                      'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
             if phase is None or self.fault:
@@ -277,11 +314,11 @@ class Controller:
                 continue
             try:
                 # Do not start idle inference once recall is underway.
-                if phase == 'IDLE' and self.busy.is_set():
+                if (phase == 'IDLE' and self.busy.is_set()) or (phase == 'WALK' and self.status != 'APPROACHING'):
                     continue
                 seq, captured, frame = item
                 last = seq
-                people = nav.detect_people(self.detector, frame)
+                people = self.detector.detect(frame)
                 self.publish_preview(seq, captured, frame, people, phase)
             except Exception as exc:
                 print('Display preview error:', exc, flush=True)
@@ -298,6 +335,12 @@ class Controller:
             label = f"{person['source']} {person['confidence']:.0%} | {'POSE OK' if strong else 'HOLD'}"
             cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, (0,0,0), 3)
             cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, color, 1)
+            pose = person.get('skeleton', {})
+            for a, b in ((0,1),(0,2),(1,3),(2,4),(5,6),(5,7),(7,9),(6,8),(8,10),(5,11),(6,12),(11,12),(11,13),(13,15),(12,14),(14,16)):
+                if a in pose and b in pose:
+                    cv.line(frame, pose[a], pose[b], (255,180,0), 2)
+            for point in pose.values():
+                cv.circle(frame, point, 3, (0,255,255), -1)
             if person['position'] is not None:
                 point = tuple(map(int, person['position']))
                 cv.circle(frame, point, 6, (255,255,0), 2)
@@ -337,7 +380,7 @@ class Controller:
                 continue
             self.last_frame = seq
             with self.inference_lock:
-                people = nav.detect_people(self.detector, frame)
+                people = self.detector.detect(frame)
             self.publish_preview(seq, captured, frame, people, 'SEARCH')
             self.check()
             attempts += 1
@@ -396,7 +439,7 @@ class Controller:
                     print('RECALL: aligned; starting range-guided approach', flush=True)
                     self.deadline = float('inf')
                     return (nav.demo_forward(self.camera) if self.args.legacy_straight
-                            else heading_guided_forward(self.camera, bias))
+                            else heading_guided_forward(self.camera, bias, self))
                 if align_turns >= MAX_ALIGN_TURNS:
                     raise nav.BodyAbort('Alignment turn limit; no forward movement')
                 align_turns += 1
@@ -577,7 +620,7 @@ def main():
                         help='Normalized initial alignment deadband; default .22')
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
-    parser.add_argument('--walk-preview',action='store_true',help='Experimental display-only YOLO during walking; may reduce performance')
+    parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     args=parser.parse_args()
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
@@ -608,7 +651,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Heading correction V1: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual gait correction V2: {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
