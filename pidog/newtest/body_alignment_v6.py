@@ -973,17 +973,31 @@ def demo_forward(camera):
         except Exception:
             d = float('nan')
         return d if math.isfinite(d) and 2 <= d <= 400 else None
-    closest = float('inf')
+    near_since = None
+    confirmed_near = float('inf')
     def observe(d):
-        nonlocal closest
+        nonlocal near_since, confirmed_near
         if d is None:
+            near_since = None
             return False
         print(f'DEMO RANGE: {d:.1f} cm', flush=True)
         if d <= APPROACH_STOP_CM:
             return True
-        if closest <= APPROACH_STOP_CM + 30 and d > closest + 30:
-            raise BodyAbort('Demo approach: uncertain near-object range; inspect and rearm')
-        closest = min(closest, d)
+        now = time.monotonic()
+        # A single above-stop echo is not evidence of sustained proximity.
+        # Keep the hard stop immediate, and retain the rebound guard once
+        # near readings have persisted for at least two spaced polls.
+        if confirmed_near <= APPROACH_STOP_CM + 30 and d > confirmed_near + 30:
+            raise BodyAbort('Demo approach: uncertain confirmed near-object range; inspect and rearm')
+        if d <= APPROACH_STOP_CM + 30:
+            if near_since is None:
+                near_since = now
+            elif now - near_since >= CLEARANCE_POLL_INTERVAL:
+                confirmed_near = min(confirmed_near, d)
+        else:
+            if near_since is not None and not math.isfinite(confirmed_near):
+                print('DEMO: isolated above-stop near echo; monitoring range', flush=True)
+            near_since = None
         return False
     try:
         check()
@@ -1155,7 +1169,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - supervised demo approach")
+    print("    PIDOG BODY ALIGNMENT V6 - refined demo range")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
