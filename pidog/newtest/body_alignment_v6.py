@@ -130,6 +130,7 @@ BODY_COOLDOWN = 0.5
 BODY_BURST_REST = 2.0
 AUTO_RECOVER_TURNS = False
 SUPERVISED_TURNS = False
+AUTO_REACQUIRE_TURNS = False
 APPROACH_STOP_CM = 45.0
 APPROACH_RESUME_CM = 60.0
 forward_seen = 0.0
@@ -920,11 +921,36 @@ def forward_cycle(camera):
     return None
 
 
+class TurnReacquisition:
+    """Three fresh, unambiguous strong pose frames before authorizing a new ID."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.candidate = None
+        self.count = 0
+
+    def observe(self, people, target, locked_id):
+        if (len(people) != 1 or target is None or not target['body_ok']
+                or target['id'] is None or target['id'] == locked_id):
+            self.reset()
+            return None
+        candidate = target['id']
+        if candidate != self.candidate:
+            self.candidate = candidate
+            self.count = 0
+        self.count += 1
+        if self.count >= HUMAN_CONFIRMATIONS:
+            self.reset()
+            return candidate
+        return None
+
+
 def configure():
     global HEAD_SPEED, KP_YAW, KP_PITCH, MAX_YAW_STEP, MAX_PITCH_STEP
     global SERVO_UPDATE_INTERVAL, SMOOTHING_FACTOR, SETTLE_AFTER_MOVE
     global MODEL_NAME, IMAGE_SIZE, TRACKER, SKIP_BUSY_INFERENCE, ENABLE_HEAD_MOVEMENT, CAMERA_HFOV, AUTO_RECOVER_TURNS
-    global SUPERVISED_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
+    global SUPERVISED_TURNS, AUTO_REACQUIRE_TURNS, APPROACH_STOP_CM, APPROACH_RESUME_CM, approach_clearance
     parser = argparse.ArgumentParser(description="PiDog supervised body alignment")
     parser.add_argument("--fast", action="store_true", help="Experimental faster servo profile")
     parser.add_argument("--model", default=MODEL_NAME, help="Pose model path, including exported NCNN model")
@@ -935,11 +961,17 @@ def configure():
     parser.add_argument("--hfov", type=float, default=0.0, help="Measured horizontal camera FOV in degrees; 0 uses yaw-only turn trigger")
     parser.add_argument("--recover-turns", action="store_true", help="Supervised only: one automatic stand recovery per turning burst after transient invalid range")
     parser.add_argument('--supervised-turns', action='store_true', help='Operator must verify all-around clearance: bypass ultrasonic gate for standing/rotation only')
+    parser.add_argument('--auto-reacquire-turns', action='store_true', help='Supervised single-person testing: automatically accept one strongly validated person after three fresh frames; forward disabled until C confirms current ID')
     parser.add_argument('--stop-cm', type=float, default=45.0, help='Forward stop threshold (minimum 30 cm); actual stopping distance is not guaranteed')
     args = parser.parse_args()
     if not math.isfinite(args.stop_cm) or not 30 <= args.stop_cm <= 150:
         parser.error('--stop-cm must be 30 to 150')
     SUPERVISED_TURNS = args.supervised_turns
+    AUTO_REACQUIRE_TURNS = args.auto_reacquire_turns
+    if AUTO_REACQUIRE_TURNS and not SUPERVISED_TURNS:
+        parser.error("--auto-reacquire-turns requires --supervised-turns")
+    if AUTO_REACQUIRE_TURNS:
+        print("WARNING: single-person reacquisition is not owner recognition; keep other people and confusing objects out of test area.", flush=True)
     APPROACH_STOP_CM = args.stop_cm
     APPROACH_RESUME_CM = args.stop_cm + 15
     approach_clearance = ClearanceMonitor(APPROACH_STOP_CM, APPROACH_RESUME_CM)
@@ -972,7 +1004,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - split turn / approach control")
+    print("    PIDOG BODY ALIGNMENT V6 - single-person continuous turning")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1034,6 +1066,8 @@ def main():
     body_direction = 0
     body_last_turn = 0.0
     locked_body_id = None
+    manually_confirmed_id = None
+    reacquire = TurnReacquisition()
     body_verified_frames = 0
     body_stop_reason = "Not armed"
     last_body_status = None
@@ -1058,7 +1092,7 @@ def main():
         print("R - Reset head")
         print("F - Toggle bounded head search (off by default)")
         print("B - Arm/disarm body turning (stands and calibrates IMU)")
-        print("C - Confirm a changed target ID (only after visually checking target)")
+        print("C - Confirm a target ID (only after visually checking target; required for forward in auto-reacquire mode)")
         print("SPACE - Pause/disarm motion; Q - Quit")
         print("Body turning starts OFF; G toggles supervised forward approach after B. SPACE stops.")
         print("Lower-body-only initial targets require C before turning; pair-only poses are head-only.")
@@ -1150,6 +1184,7 @@ def main():
                 body_since = None
                 aligned_since = None
                 body_verified_frames = 0
+                reacquire.reset()
                 waiting_for_servo = True
                 smoothed_position = None
                 previous_source = None
@@ -1188,6 +1223,7 @@ def main():
             if busy and worker.kind == 'forward':
                 matching = [p for p in valid_people if p['id'] == locked_body_id and p['body_ok']]
                 forward_target_ok = (len(valid_people) == 1 and len(matching) == 1
+                    and (not AUTO_REACQUIRE_TURNS or len(people) == 1)
                     and frame_age <= MAX_FRAME_AGE
                     and abs((float(matching[0]['position'][0]) - center_x) / (width/2)) <= .25)
                 if forward_target_ok:
@@ -1247,17 +1283,34 @@ def main():
             # Multiple validated people are ambiguous and block movement.
             if len(valid_people) != 1 or not fresh:
                 target = None
-            # A lost ID blocks leg motion, not the armed state.
-            # A different ID needs explicit operator confirmation.
+            # Keep turns armed across ID churn. The opt-in single-person mode
+            # permits a new strong pose after three fresh, unambiguous frames.
+            # A changed ID never inherits forward-walking permission.
             if fresh:
-                if (target is None or not target["body_ok"]
-                        or target["id"] is None):
+                if AUTO_REACQUIRE_TURNS and body_enabled and tracking_enabled:
+                    if (target is None or target['id'] != locked_body_id
+                            or len(people) != 1):
+                        follow_enabled = False
+                        forward_target_ok = False
+                        manually_confirmed_id = None
+                        approach_clearance.reset()
+                    new_id = reacquire.observe(people, target, locked_body_id)
+                    if new_id is not None:
+                        print(f'AUTO TURN TARGET: {locked_body_id} -> {new_id}; forward requires C then G', flush=True)
+                        locked_body_id = new_id
+                        body_verified_frames = HUMAN_CONFIRMATIONS - 1
+                        body_since = None
+                else:
+                    reacquire.reset()
+                if (target is None or not target['body_ok'] or target['id'] is None
+                        or (AUTO_REACQUIRE_TURNS and len(people) != 1)):
                     body_verified_frames = 0
                     body_since = None
                 elif body_enabled and tracking_enabled:
-                    if locked_body_id is None and target["source"] not in LOWER_SOURCES:
-                        locked_body_id = target["id"]
-                    if target["id"] == locked_body_id:
+                    if (not AUTO_REACQUIRE_TURNS and locked_body_id is None
+                            and target['source'] not in LOWER_SOURCES):
+                        locked_body_id = target['id']
+                    if target['id'] == locked_body_id:
                         body_verified_frames = min(HUMAN_CONFIRMATIONS, body_verified_frames + 1)
                     else:
                         body_verified_frames = 0
@@ -1291,14 +1344,15 @@ def main():
                     body_status = clearance.status
                 elif not fresh:
                     body_status = "WAIT FRESH FRAME"
-                elif len(valid_people) > 1:
-                    body_status = "HOLD: multiple targets"
+                elif len(valid_people) > 1 or (AUTO_REACQUIRE_TURNS and len(people) > 1):
+                    body_status = "HOLD: multiple detections"
                 elif target is None:
                     body_status = "HOLD: target missing"
                 elif target["id"] is None or not target["body_ok"]:
                     body_status = "HOLD: pose not verified"
                 elif target["id"] != locked_body_id:
-                    body_status = "NEW ID - confirm C"
+                    body_status = (f"REACQUIRE TURN {reacquire.count}/{HUMAN_CONFIRMATIONS}"
+                                   if AUTO_REACQUIRE_TURNS else "NEW ID - confirm C")
                 elif body_verified_frames < HUMAN_CONFIRMATIONS:
                     body_status = "CONFIRMING POSE"
                 elif abs(current_yaw) < BODY_TRIGGER and not CAMERA_HFOV:
@@ -1392,7 +1446,8 @@ def main():
                 # Body alignment: only from a fresh, single, confirmed target.
                 # Camera right is positive body rotation; servo yaw sign is inverted.
                 body_candidate = (body_enabled and tracking_enabled and turn_clear()
-                                  and confirmation_count >= REQUIRED_CONFIRMATIONS
+                                  and (AUTO_REACQUIRE_TURNS or confirmation_count >= REQUIRED_CONFIRMATIONS)
+                                  and (not AUTO_REACQUIRE_TURNS or len(people) == 1)
                                   and body_verified_frames >= HUMAN_CONFIRMATIONS
                                   and target["body_ok"] and target["id"] is not None
                                   and target["id"] == locked_body_id
@@ -1448,6 +1503,7 @@ def main():
                 # ==============================
                 elif (follow_enabled and body_enabled and tracking_enabled and fresh
                       and target['id'] == locked_body_id and target['body_ok']
+                      and (not AUTO_REACQUIRE_TURNS or (manually_confirmed_id == locked_body_id and len(people) == 1))
                       and body_verified_frames >= HUMAN_CONFIRMATIONS
                       and abs(current_yaw) <= BODY_RELEASE and abs(error_x) <= .12):
                     if abs(current_yaw) > 1 or abs(current_pitch) > 1:
@@ -1469,6 +1525,9 @@ def main():
                             busy = True
                             body_verified_frames = 0
                             action = 'FORWARD - SPACE STOPS'
+                elif (AUTO_REACQUIRE_TURNS and body_enabled and tracking_enabled
+                      and (reacquire.count > 0 or body_candidate)):
+                    action = "HOLD HEAD - VERIFY TURN"
                 elif not tracking_enabled:
                     action = "TRACKING PAUSED"
                 elif (
@@ -1492,8 +1551,6 @@ def main():
                         smoothed_position = None
                         if torso_mode:
                             action = f"TRACKING {source} - LIMITED PITCH"
-            if not busy and not action.startswith('APPROACH:'):
-                approach_clearance.reset()
             # ==================================
             # HANDLE TEMPORARY TARGET LOSS
             # ==================================
@@ -1537,6 +1594,8 @@ def main():
                             action = "BOUNDED SEARCH"
                         elif actual_step < 0.1:
                             search_armed = False
+            if not busy and not action.startswith('APPROACH:'):
+                approach_clearance.reset()
             # ==================================
             # CALCULATE ALIGNMENT REGION
             # ==================================
@@ -1837,7 +1896,10 @@ def main():
                 body_stop_reason = "Operator stop"
                 print("All tracking paused; body disarmed.")
             elif key == ord("g"):
-                if body_enabled and tracking_enabled:
+                if (body_enabled and tracking_enabled and AUTO_REACQUIRE_TURNS
+                        and not follow_enabled and (manually_confirmed_id is None or manually_confirmed_id != locked_body_id)):
+                    print("Forward blocked: visually confirm current person with C, then G.", flush=True)
+                elif body_enabled and tracking_enabled:
                     follow_enabled = not follow_enabled
                     approach_clearance.reset()
                     forward_target_ok = False
@@ -1850,6 +1912,8 @@ def main():
                         and len(valid_people) == 1 and target is not None
                         and target["body_ok"] and target["id"] is not None):
                     locked_body_id = target["id"]
+                    manually_confirmed_id = locked_body_id
+                    reacquire.reset()
                     body_verified_frames = 0
                     body_since = None
                     print(f"Operator confirmed body target ID {locked_body_id}; revalidating pose.")
@@ -2006,6 +2070,8 @@ def main():
                         body_stop_reason = 'Operator reset/stop'
                 body_since = None
                 locked_body_id = None
+                manually_confirmed_id = None
+                reacquire.reset()
                 body_verified_frames = 0
                 reset_feedback()
                 search_armed = False
