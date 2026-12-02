@@ -161,6 +161,18 @@ def heading_guided_forward(camera, bias, controller):
             near_since = None
         return False
 
+    def reacquire():
+        # Only retry while stationary with the head facing forward.
+        check()
+        dog.body_stop()
+        if not dog.is_legs_done() or not dog.is_head_done():
+            raise nav.BodyAbort('Demo approach: servos busy')
+        controller.status = 'REACQUIRING PERSON - STOPPED'
+        print('POSE LOST: stationary reacquisition', flush=True)
+        error = controller.observe(time.monotonic(), seconds=3.0)
+        check()
+        return error
+
     def stopping():
         print('DEMO: STOPPING DISTANCE REACHED', flush=True)
         return 'Stopping distance reached'
@@ -211,7 +223,15 @@ def heading_guided_forward(camera, bias, controller):
                     print('HOLD: clearance changed after vision; rechecking stationary', flush=True)
                     continue
                 if error is None:
-                    raise nav.BodyAbort('Approach: person lost; no further forward movement')
+                    error = reacquire()
+                    d = distance()
+                    if observe(d):
+                        return stopping()
+                    if d is None or d < nav.APPROACH_STOP_CM + 15:
+                        raise nav.BodyAbort('Approach: clearance unavailable after reacquisition')
+                    if error is None:
+                        return 'Person no longer verified; stopped safely; returning to listening'
+                    continue
                 direction = heading_decision(0, error, controller.args.align_error)
                 print(f'VISUAL CHECK: error {error:+.2f}', flush=True)
                 if not direction:
@@ -224,15 +244,25 @@ def heading_guided_forward(camera, bias, controller):
                 turn_limit = max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60)
                 window = StationaryRangeWindow(turn_limit, nav.CLEARANCE_CONFIRMATIONS)
                 clear_until = time.monotonic() + 8.0
+                blocked_samples = 0
                 while True:
                     check()
                     d = distance()
                     if observe(d):
                         return stopping()
+                    # A valid but blocked turn is a normal navigation outcome.
+                    # Missing echoes must not be mistaken for confirmed blockage.
+                    blocked_samples = (blocked_samples + 1 if d is not None
+                                       and nav.APPROACH_STOP_CM < d < turn_limit else 0)
                     if window.add(d):
                         print(f'FILTERED TURN RANGE: {window.median:.1f} cm', flush=True)
                         break
                     if time.monotonic() >= clear_until:
+                        if blocked_samples >= nav.CLEARANCE_CONFIRMATIONS:
+                            check()
+                            if not dog.is_legs_done() or not dog.is_head_done():
+                                raise nav.BodyAbort('Demo approach: servos busy')
+                            return 'Insufficient clearance to turn; stopped safely; returning to listening'
                         raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
                     time.sleep(nav.CLEARANCE_POLL_INTERVAL)
                 # Reverify the person after waiting; never turn on a stale pose.
@@ -240,7 +270,16 @@ def heading_guided_forward(camera, bias, controller):
                 error = controller.observe(time.monotonic(), seconds=2.5)
                 check()
                 if error is None:
-                    raise nav.BodyAbort('Approach: person lost during clearance check')
+                    error = reacquire()
+                    d = distance()
+                    if observe(d):
+                        return stopping()
+                    if d is None:
+                        raise nav.BodyAbort('Approach: invalid range after reacquisition')
+                    if error is None:
+                        return 'Person no longer verified; stopped safely; returning to listening'
+                    # Repeat all stationary clearance checks before any motion.
+                    continue
                 direction = heading_decision(0, error, controller.args.align_error)
                 d = distance()
                 if observe(d):
@@ -888,7 +927,7 @@ def main():
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
-        print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print(f'Visual recall V11 (stationary pose recovery): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
         print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
