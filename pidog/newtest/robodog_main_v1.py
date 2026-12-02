@@ -17,8 +17,8 @@ import body_alignment_v6 as nav
 ROOT = Path(__file__).resolve().parent
 MAX_SEARCH_TURNS = 26
 MAX_ALIGN_TURNS = 8
-SEARCH_SECONDS = 120.0
-HEAD_SCAN = (0, 30, -30)
+SEARCH_SECONDS = 85.0
+HEAD_SCAN = (0, -30, 30)
 ALIGN_ERROR = .22
 POSE_VOTES = 3
 
@@ -32,21 +32,9 @@ def heading_decision(yaw, error):
     return 0
 
 
-class DetectionOnly:
-    """Reuse V6 pose validation, without requiring ByteTrack IDs at stops."""
-    def __init__(self, model):
-        self.model = model
-
-    def track(self, frame, **kwargs):
-        kwargs.pop('persist', None)
-        kwargs.pop('tracker', None)
-        return self.model.predict(frame, **kwargs)
-
-
 class Controller:
     def __init__(self, args, model, camera, dog):
         self.args, self.model, self.camera, self.dog = args, model, camera, dog
-        self.detector = DetectionOnly(model)
         self.status = 'LISTENING'
         self.worker = None
         self.fault = False
@@ -78,11 +66,10 @@ class Controller:
         nav.current_yaw, nav.current_pitch = yaw, 0.0
         return time.monotonic() + .15
 
-    def observe(self, after, seconds=2.5):
-        """Verify spatially consistent strong poses, not transient tracker IDs."""
+    def observe(self, after, seconds=2.0):
+        """Three distinct fresh strong pose frames, one person only."""
         end = time.monotonic() + seconds
         votes, previous = 0, None
-        attempts = strong = 0
         while time.monotonic() < end:
             self.check()
             item, _ = self.camera.get()
@@ -91,26 +78,21 @@ class Controller:
                 time.sleep(.02)
                 continue
             self.last_frame = seq
-            people = nav.detect_people(self.detector, frame)
+            people = nav.detect_people(self.model, frame)
             self.check()
-            attempts += 1
             if len(people) > 1:
                 raise nav.BodyAbort('Multiple people; recall ambiguous')
-            if time.monotonic()-captured > nav.MAX_FRAME_AGE or len(people) != 1 or not people[0]['body_ok']:
+            if time.monotonic()-captured > nav.MAX_FRAME_AGE or len(people) != 1 or not people[0]['body_ok'] or people[0]['id'] is None:
                 votes, previous = 0, None
-                if people:
-                    print(f"POSE HOLD: {people[0]['source']} strong={people[0]['body_ok']}", flush=True)
                 continue
             person = people[0]
             x = float(person['position'][0]); width = frame.shape[1]
             error = (x-width*(.5+nav.CENTER_OFFSET_X))/(width/2)
-            strong += 1
-            votes = votes+1 if previous is not None and abs(error-previous) <= .25 else 1
-            previous = error
+            votes = votes+1 if person['id'] == previous else 1
+            previous = person['id']
             if votes >= POSE_VOTES:
-                print(f'PERSON VERIFIED: {person["source"]}, error {error:+.2f}, votes {votes}', flush=True)
+                print(f'PERSON VERIFIED: ID {previous}, {person["source"]}, error {error:+.2f}', flush=True)
                 return error
-        print(f'NO VERIFIED POSE: yaw={nav.current_yaw:+.0f}, frames={attempts}, strong={strong}', flush=True)
         return None
 
     def recall(self):
@@ -120,14 +102,14 @@ class Controller:
         voice.current_posture = 'standing'
         voice.last_head_pitch = 0
         self.check()
-        def scan():
-            self.status = 'HEAD SEARCH'
-            for yaw in HEAD_SCAN:
-                candidate = self.observe(self.head(yaw))
-                if candidate is not None:
-                    return candidate
-            return None
-        candidate = scan()
+        # A head sweep first, then bounded incremental right turns. No forward
+        # motion until a fresh neutral-head pose confirms alignment.
+        self.status = 'HEAD SEARCH'
+        candidate = None
+        for yaw in HEAD_SCAN:
+            candidate = self.observe(self.head(yaw))
+            if candidate is not None:
+                break
         search_turns, align_turns, swept = 0, 0, 0.0
         while True:
             self.check()
@@ -144,22 +126,17 @@ class Controller:
                 self.status = 'ALIGNING RIGHT' if direction > 0 else 'ALIGNING LEFT'
             else:
                 if search_turns >= MAX_SEARCH_TURNS or swept >= 360:
-                    self.head(0)
-                    return 'Person not found; no forward movement'
-                # No reliable acoustic bearing: choose a left-first sweep.
-                direction = -1
+                    raise nav.BodyAbort('Person not found in bounded search')
+                direction = 1
                 search_turns += 1
-                self.status = 'BODY SEARCH LEFT'
-            searching = candidate is None
+                self.status = 'BODY SEARCH RIGHT'
             self.head(0)
             self.check()
             print(self.status, flush=True)
             rotation = nav.turn_body_cycle(direction, bias, self.camera)
-            if searching:
+            if candidate is None:
                 swept += abs(rotation)
             candidate = self.observe(self.head(0))
-            if candidate is None and (not searching or search_turns % 3 == 0):
-                candidate = scan()
 
     def posture(self, action, pitch, speed, name):
         self.check()
@@ -250,7 +227,7 @@ class Controller:
                 frame=item[2].copy()
                 cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
                 cv.putText(frame,'SPACE stop | R rearm | Q quit',(10,55),cv.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
-                cv.imshow('PiDog integrated V1 - improved search',frame)
+                cv.imshow('PiDog integrated V1',frame)
             key=cv.waitKey(1)&255
             if key in (ord('q'),27): break
             if key==32: self.stop()
@@ -303,7 +280,7 @@ def main():
         input('Inspect stance and area, then press Enter: ')
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
-        print('Improved search: left-first, ID-independent pose verification. Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
+        print('Say Come here. G tests recall without voice. SPACE stop; R rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:
