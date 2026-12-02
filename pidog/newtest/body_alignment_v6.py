@@ -32,7 +32,7 @@ IMAGE_SIZE = 320
 MIN_CONFIDENCE = 0.60
 KEYPOINT_CONFIDENCE = 0.55
 HUMAN_CONFIRMATIONS = 3
-LOWER_SOURCES = ("KNEES", "ANKLES")
+LOWER_SOURCES = ("KNEES", "ANKLES", "SHIN")
 PARTIAL_PITCH_SCALE = 0.35
 CAMERA_HFOV = 0.0  # Optional calibrated horizontal FOV; 0 retains V5 yaw trigger.
 
@@ -327,10 +327,8 @@ def validated_pose(points, confidence, box):
         position, source = get_head_position(points, confidence)
         if position is not None:
             return position, source, body_ok, count
-    if torso_ok:
-        a,b = (5,6) if shoulders else (11,12)
-        return (points[a]+points[b])/2, "SHOULDERS" if shoulders else "HIPS", body_ok, count
-    # Lower-body fallback: require a plausible knee-to-ankle segment.
+    # Prefer lower landmarks when shoulders are cropped out and the
+    # lower-body geometry is supported. Keep the original strong-pose gate.
     knees, ankles = pair(13,14), pair(15,16)
     def shin(k, a):
         if not (ok(k) and ok(a)):
@@ -338,12 +336,22 @@ def validated_pose(points, confidence, box):
         dx, dy = points[a] - points[k]
         return .08*h <= dy <= .98*h and abs(dx) <= max(.65*w, dy)
     left, right = shin(13,15), shin(14,16)
-    # Both knees plus both ankles, or a pair and one credible shin.
-    # A pair without a shin is useful for head tracking only, never legs.
     lower_ok = (knees or ankles) and (left or right) and sum(ok(i) for i in (13,14,15,16)) >= 3
+    if torso_ok and shoulders:
+        return (points[5]+points[6])/2, "SHOULDERS", body_ok, count
+    if lower_ok:
+        a,b = (13,14) if knees else (15,16)
+        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", True, count
+    if torso_ok:
+        return (points[11]+points[12])/2, "HIPS", body_ok, count
+    # An isolated pair or a single plausible shin can guide the head,
+    # but cannot authorize a body turn or forward gait.
     if knees or ankles:
         a,b = (13,14) if knees else (15,16)
-        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", lower_ok, count
+        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", False, count
+    if left or right:
+        k,a = (13,15) if left else (14,16)
+        return (points[k]+points[a])/2, "SHIN", False, count
     return None, "UNVERIFIED", False, count
 
 
@@ -1004,7 +1012,7 @@ def main():
     global SEARCH_ENABLED
     configure()
     print("================================")
-    print("    PIDOG BODY ALIGNMENT V6 - single-person continuous turning")
+    print("    PIDOG BODY ALIGNMENT V6 - improved lower-body tracking")
     print("================================")
     print("Loading YOLO Pose model...")
     model = YOLO(MODEL_NAME, task="pose")
@@ -1382,11 +1390,13 @@ def main():
                 # Reset smoothing when switching
                 # between different facial landmarks.
                 if source != previous_source:
-                    smoothed_position = None
-                    confirmation_count = 0
+                    if smoothed_position is not None:
+                        # Horizontal position should not jump with landmark height.
+                        smoothed_position[1] = float(raw_position[1])
+                    else:
+                        confirmation_count = 0
                     previous_source = source
-                    # Same-ID pose validation survives landmark switches.
-                    reset_feedback()
+                    pitch_control.reset()
                 # Smooth face coordinates.
                 if smoothed_position is None:
                     smoothed_position = (
@@ -1420,7 +1430,7 @@ def main():
                 if torso_mode:
                     # Center partial body landmarks lower in the image, with a
                     # wider deadband and reduced pitch gain; avoid looking at floor.
-                    partial_center = height * (.48 if source != "ANKLES" else .65)
+                    partial_center = height * (.65 if source == "ANKLES" else .57 if source in ("KNEES", "SHIN") else .48)
                     error_y = (smoothed_position[1] - partial_center) / (height / 2)
                 if CAMERA_HFOV:
                     # Pixel angles relative to the calibrated center, not image center.
@@ -1866,7 +1876,7 @@ def main():
             # DISPLAY CAMERA WINDOW
             # ==================================
             cv.imshow(
-                "PiDog Body Alignment V6",
+                "PiDog Body Alignment V6 - Lower Body",
                 frame
             )
             # ==================================
