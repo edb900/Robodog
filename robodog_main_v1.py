@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+"""Supervised single-person voice recall. Requires the working demo V6 and voice V7."""
+import argparse
+import json
+import math
+import statistics
+from collections import deque
+import queue
+import threading
+import time
+from pathlib import Path
+
+import cv2 as cv
+from ultralytics import YOLO
+from pidog import Pidog
+import voice_commands_v7 as voice
+import body_alignment_v6 as nav
+
+ROOT = Path(__file__).resolve().parent
+MAX_SEARCH_TURNS = 36
+MAX_ALIGN_TURNS = 8
+SEARCH_SECONDS = 120.0
+ALIGN_SECONDS = 45.0
+LEFT_PROBE_DEG = 45.0
+MAX_SEARCH_TRAVEL_DEG = 420.0
+SEARCH_OBSERVE_SECONDS = 1.5
+HEAD_SCAN = (0, 30, -30)
+ALIGN_ERROR = .25
+POSE_VOTES = 3
+HEADING_DEADBAND = 10.0
+MAX_HEADING_CORRECTIONS = 6
+MIN_TURN_CLEARANCE = 105.0
+MAX_CONSECUTIVE_RECOVERIES = 3
+MAX_TOTAL_RECOVERIES = 6
+RECOVERY_SETTLE_SECONDS = .25
+CLAP_WAIT_SECONDS = 8.0
+CLAP_QUIET_SECONDS = 0.8
+CLAP_MIN_GAP = 0.65
+CLAP_MAX_GAP = 3.0
+CLAP_ANGLE_TOLERANCE = 35.0
+CLAP_FRONT_TOLERANCE = 25.0
+
+
+class StationaryRangeWindow:
+    """Three valid clear polls within five; latest must be valid and clear.
+
+    Invalid echoes are not distances. A valid low reading clears the history.
+    Median is diagnostic only: it never overrides a close reading.
+    """
+    def __init__(self, minimum, required=3):
+        self.minimum = minimum
+        self.required = required
+        self.samples = deque(maxlen=5)
+
+    def add(self, distance):
+        if distance is not None and distance < self.minimum:
+            self.samples.clear()
+            return False
+        self.samples.append(distance)
+        return (distance is not None and
+                len(self.valid) >= self.required)
+
+    @property
+    def valid(self):
+        return [d for d in self.samples if d is not None]
+
+    @property
+    def median(self):
+        return statistics.median(self.valid) if self.valid else None
+
+
+def heading_correction(heading, distance, stop_cm):
+    """Correct measured yaw only; never infer sideways translation from gyro."""
+    if not math.isfinite(heading) or abs(heading) > 35:
+        raise nav.BodyAbort('Approach: excessive or invalid heading drift')
+    if abs(heading) < HEADING_DEADBAND:
+        return 0
+    if not math.isfinite(distance) or distance < max(MIN_TURN_CLEARANCE, stop_cm + 60):
+        raise nav.BodyAbort('Approach: heading drift near obstacle; inspect and rearm')
+    return -1 if heading > 0 else 1
+
+
+class HeadingEstimate:
+    """Short-term relative yaw using the same calibrated gyro axis as V6."""
+    def __init__(self, bias):
+        self.bias = bias
+        self.angle = 0.0
+        self.previous = None
+        self.previous_rate = 0.0
+
+    def rate(self):
+        rate = (nav.gyro_rate() - self.bias) * nav.GYRO_SIGN
+        if not math.isfinite(rate) or abs(rate) > 300:
+            raise nav.BodyAbort('Approach: invalid gyro rate')
+        return rate
+
+    def begin(self):
+        self.previous_rate = self.rate()
+        self.previous = time.monotonic()
+
+    def sample(self):
+        now = time.monotonic()
+        rate = self.rate()
+        dt = now - self.previous
+        if not 0 <= dt <= .30:
+            raise nav.BodyAbort('Approach: gyro sample gap; inspect and rearm')
+        self.angle += .5 * (self.previous_rate + rate) * dt
+        self.previous, self.previous_rate = now, rate
+
+
+def heading_guided_forward(camera, bias, controller):
+    """Range-protected gait cycles with stationary visual heading feedback."""
+    dog = nav.my_dog
+    deadline = time.monotonic() + 75.0
+    estimate = HeadingEstimate(bias)
+    corrections = 0
+    recoveries = 0
+    total_recoveries = 0
+    near_since = None
+    confirmed_near = float('inf')
+
+    def check():
+        nav.body_key()
+        now = time.monotonic()
+        if now >= deadline:
+            raise nav.BodyAbort('Demo approach time limit; inspect and rearm')
+        item, failed = camera.get()
+        if failed or item is None or now - item[1] > .8:
+            raise nav.BodyAbort('Demo approach: camera unavailable')
+        return now
+
+    def distance(for_turn=False):
+        if controller.args.realsense and not for_turn:
+            try:
+                return nav.target_depth_gate.check(0) * 100.0
+            except ValueError:
+                return None
+        try:
+            d = float(dog.read_distance())
+        except Exception:
+            d = float('nan')
+        if not math.isfinite(d) or not 2 <= d <= 400:
+            print(f'INVALID RANGE: {d!r}', flush=True)
+            return None
+        return d
+
+    def observe(d):
+        nonlocal near_since, confirmed_near
+        if d is None:
+            near_since = None
+            return False
+        print(f'{"CLOSEST OBJECT (RealSense)" if controller.args.realsense else "PERSON RANGE (ultrasonic)"}: {d:.1f} cm', flush=True)
+        if d <= nav.APPROACH_STOP_CM:
+            return True
+        now = time.monotonic()
+        if confirmed_near <= nav.APPROACH_STOP_CM + 30 and d > confirmed_near + 30:
+            raise nav.BodyAbort('Demo approach: uncertain confirmed near-object range; inspect and rearm')
+        if d <= nav.APPROACH_STOP_CM + 30:
+            if near_since is None:
+                near_since = now
+            elif now - near_since >= nav.CLEARANCE_POLL_INTERVAL:
+                confirmed_near = min(confirmed_near, d)
+        else:
+            if near_since is not None and not math.isfinite(confirmed_near):
+                print('DEMO: isolated above-stop near echo; monitoring range', flush=True)
+            near_since = None
+        return False
+
+    def stopping():
+        print('DEMO: STOPPING DISTANCE REACHED', flush=True)
+        return 'Stopping distance reached'
+
+    try:
+        check()
+        dog.body_stop()
+        dog.head_stop()
+        dog.head_move([[0, 0, 0]], immediately=True, speed=nav.HEAD_SPEED)
+        while not dog.is_head_done():
+            check()
+            time.sleep(.02)
+        nav.current_yaw = nav.current_pitch = 0.0
+        time.sleep(.2)
+        for cycle in range(nav.DEMO_MAX_CYCLES):
+            while True:
+                window = StationaryRangeWindow(nav.APPROACH_STOP_CM + 15,
+                                               nav.CLEARANCE_CONFIRMATIONS)
+                wait_until = time.monotonic() + 8.0
+                while True:
+                    now = check()
+                    d = distance()
+                    if observe(d):
+                        return stopping()
+                    if window.add(d):
+                        print(f'FILTERED STATIONARY RANGE: {window.median:.1f} cm', flush=True)
+                        break
+                    if now >= wait_until:
+                        raise nav.BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
+                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                check()
+                if not dog.is_legs_done() or not dog.is_head_done():
+                    raise nav.BodyAbort('Demo approach: servos busy')
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None or d < nav.APPROACH_STOP_CM + 15:
+                    print('HOLD: clearance changed before gait; rechecking stationary', flush=True)
+                    continue
+                # Pause preview inference while obtaining fresh stationary pose votes.
+                controller.status = 'VISUAL ALIGNMENT'
+                error = controller.observe(time.monotonic(), seconds=2.5)
+                check()
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None or d < nav.APPROACH_STOP_CM + 15:
+                    print('HOLD: clearance changed after vision; rechecking stationary', flush=True)
+                    continue
+                if error is None:
+                    raise nav.BodyAbort('Approach: person lost; no further forward movement')
+                direction = heading_decision(0, error, controller.args.align_error)
+                print(f'VISUAL CHECK: error {error:+.2f}', flush=True)
+                if not direction:
+                    # Vision establishes a new reference, not the previous body heading.
+                    estimate.angle = 0.0
+                    break
+                # A noisy earlier sample is not a reason to turn blindly or to
+                # give up immediately. Hold still and require a new clear window.
+                controller.status = 'CHECKING TURN CLEARANCE'
+                turn_limit = max(MIN_TURN_CLEARANCE, nav.APPROACH_STOP_CM + 60)
+                window = StationaryRangeWindow(turn_limit, nav.CLEARANCE_CONFIRMATIONS)
+                clear_until = time.monotonic() + 8.0
+                while True:
+                    check()
+                    d = distance(for_turn=True)
+                    if d is not None and d <= nav.APPROACH_STOP_CM:
+                        return stopping()
+                    if window.add(d):
+                        print(f'FILTERED TURN RANGE: {window.median:.1f} cm', flush=True)
+                        break
+                    if time.monotonic() >= clear_until:
+                        raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
+                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                # Reverify the person after waiting; never turn on a stale pose.
+                controller.status = 'VISUAL ALIGNMENT'
+                error = controller.observe(time.monotonic(), seconds=2.5)
+                check()
+                if error is None:
+                    raise nav.BodyAbort('Approach: person lost during clearance check')
+                direction = heading_decision(0, error, controller.args.align_error)
+                d = distance(for_turn=True)
+                if d is not None and d <= nav.APPROACH_STOP_CM:
+                    return stopping()
+                if not direction:
+                    # Return through normal clearance checks before forward gait.
+                    continue
+                if d is None or d < turn_limit:
+                    print('HOLD: turn clearance changed; rechecking stationary', flush=True)
+                    continue
+                if corrections >= MAX_HEADING_CORRECTIONS:
+                    raise nav.BodyAbort('Approach: visual correction limit; inspect and rearm')
+                corrections += 1
+                controller.status = 'VISUAL CORRECTION LEFT' if direction < 0 else 'VISUAL CORRECTION RIGHT'
+                print(controller.status, flush=True)
+                nav.turn_body_cycle(direction, bias, camera)
+                check()
+                # Repeat clearance and fresh pose checks after every correction.
+            check()
+            try:
+                nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
+            except ValueError as exc:
+                raise nav.BodyAbort(str(exc)) from exc
+            print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
+            controller.status = 'APPROACHING'
+            estimate.begin()
+            gait_start = time.monotonic()
+            dog.do_action('forward', step_count=1, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
+            interrupted = False
+            while True:
+                now = check()
+                try:
+                    nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
+                except ValueError as exc:
+                    raise nav.BodyAbort(str(exc)) from exc
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None:
+                    dog.body_stop()
+                    interrupted = True
+                    break
+                estimate.sample()
+                if abs(estimate.angle) > 35:
+                    raise nav.BodyAbort('Approach: excessive gait rotation')
+                if dog.is_legs_done():
+                    break
+                if now - gait_start > nav.BODY_TURN_TIMEOUT:
+                    raise nav.BodyAbort('Demo approach: gait timeout')
+                time.sleep(.05)
+            if interrupted:
+                recoveries += 1
+                total_recoveries += 1
+                if recoveries > MAX_CONSECUTIVE_RECOVERIES or total_recoveries > MAX_TOTAL_RECOVERIES:
+                    raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
+                controller.status = 'RANGE RECOVERY - STOPPED'
+                print(f'HOLD: invalid range; motors stopped; recovery {recoveries}/{MAX_CONSECUTIVE_RECOVERIES}; total {total_recoveries}/{MAX_TOTAL_RECOVERIES}', flush=True)
+                until = time.monotonic() + RECOVERY_SETTLE_SECONDS
+                while time.monotonic() < until:
+                    check()
+                    if observe(distance()):
+                        return stopping()
+                    time.sleep(.05)
+                if not dog.is_legs_done():
+                    raise nav.BodyAbort('Recovery: legs not stationary')
+                # Next cycle requires full stationary clearance and fresh pose.
+                continue
+            # Include the brief settling interval in the heading estimate.
+            settle_until = time.monotonic() + .15
+            while time.monotonic() < settle_until:
+                check()
+                d = distance()
+                if observe(d):
+                    return stopping()
+                if d is None:
+                    dog.body_stop()
+                    interrupted = True
+                    break
+                estimate.sample()
+                if abs(estimate.angle) > 35:
+                    raise nav.BodyAbort('Approach: excessive gait rotation')
+                time.sleep(.03)
+            if interrupted:
+                recoveries += 1
+                total_recoveries += 1
+                if recoveries > MAX_CONSECUTIVE_RECOVERIES or total_recoveries > MAX_TOTAL_RECOVERIES:
+                    raise nav.BodyAbort('Repeated invalid range; inspect sensor and stance')
+                print(f'HOLD: invalid settling range; recovery {recoveries}/{MAX_CONSECUTIVE_RECOVERIES}; total {total_recoveries}/{MAX_TOTAL_RECOVERIES}', flush=True)
+                continue
+            recoveries = 0  # Only an entirely successful gait resets consecutive failures.
+            print(f'Forward cycle completed; heading drift {estimate.angle:+.1f} deg', flush=True)
+        raise nav.BodyAbort('Demo approach cycle limit; inspect and rearm')
+    finally:
+        dog.body_stop()
+
+
+
+def heading_decision(yaw, error, tolerance=ALIGN_ERROR):
+    # Calibrated servo sign: negative head yaw looks right.
+    if abs(yaw) > 1:
+        return 1 if yaw * nav.YAW_SIGN > 0 else -1
+    if abs(error) > tolerance:
+        return 1 if error > 0 else -1
+    return 0
+
+
+def search_direction(relative_heading, sweeping_right):
+    """Probe left briefly, then sweep right from the measured left endpoint."""
+    sweeping_right = sweeping_right or relative_heading <= -LEFT_PROBE_DEG
+    return (1 if sweeping_right else -1), sweeping_right
+
+
+class DetectionOnly:
+    """Reuse V6 pose validation, without requiring ByteTrack IDs at stops."""
+    def __init__(self, model):
+        self.model = model
+
+    def track(self, frame, **kwargs):
+        kwargs.pop('persist', None)
+        kwargs.pop('tracker', None)
+        self.results = self.model.predict(frame, **kwargs)
+        return self.results
+
+    def detect(self, frame):
+        people = nav.detect_people(self, frame)
+        poses = []
+        for result in self.results:
+            if result.boxes is None:
+                continue
+            kp = result.keypoints
+            xy = kp.xy.cpu().numpy() if kp is not None else None
+            conf = kp.conf.cpu().numpy() if kp is not None and kp.conf is not None else None
+            for i in range(len(result.boxes)):
+                pose = {}
+                if xy is not None and conf is not None and i < len(xy) and i < len(conf):
+                    for j in range(min(17, len(xy[i]), len(conf[i]))):
+                        if nav.valid_keypoint(xy[i], conf[i], j):
+                            x, y = map(int, xy[i][j])
+                            if 0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]:
+                                pose[j] = (x, y)
+                poses.append(pose)
+        for person, pose in zip(people, poses):
+            person['skeleton'] = pose
+        return people
+
+
+class Controller:
+    def __init__(self, args, model, camera, dog):
+        self.args, self.model, self.camera, self.dog = args, model, camera, dog
+        self.detector = DetectionOnly(model)
+        self.status = 'LISTENING'
+        self.worker = None
+        self.fault = False
+        self.intentional_stop = False
+        self.commands = queue.Queue(maxsize=1)
+        self.shutdown = threading.Event()
+        self.busy = threading.Event()
+        self.lock = threading.Lock()
+        self.last_frame = -1
+        self.deadline = float('inf')
+        self.preview = None
+        self.preview_lock = threading.Lock()
+        self.inference_lock = threading.Lock()
+        self.preview_thread = None
+
+    def publish_preview(self, seq, captured, frame, people, phase):
+        # Keep the boxes attached to the exact image that produced them.
+        with self.preview_lock:
+            self.preview = (seq, captured, frame, people, phase)
+
+    def preview_loop(self):
+        """Detection overlay; RealSense walking also refreshes the torso depth gate."""
+        last = -1
+        while not self.shutdown.wait(.10 if self.args.realsense else .70):
+            phase = ('IDLE' if not self.busy.is_set() else
+                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else
+                     'DEPTH' if self.args.realsense else None)
+            if phase is None or self.fault:
+                continue
+            item, failed = self.camera.get()
+            if failed or item is None or item[0] == last:
+                continue
+            if not self.inference_lock.acquire(blocking=False):
+                continue
+            try:
+                # Do not start idle inference once recall is underway.
+                if (phase == 'IDLE' and self.busy.is_set()) or (phase == 'WALK' and self.status != 'APPROACHING'):
+                    continue
+                seq, captured, frame = item
+                last = seq
+                people = self.detector.detect(frame)
+                self.publish_preview(seq, captured, frame, people, phase)
+            except Exception as exc:
+                print('Display preview error:', exc, flush=True)
+                return
+            finally:
+                self.inference_lock.release()
+
+    def draw_detections(self, frame, people):
+        if self.args.realsense:
+            nav.draw_depth(frame, people)
+        for person in people:
+            x1, y1, x2, y2 = person['box']
+            strong = person['body_ok']
+            color = (0, 255, 0) if strong else (0, 165, 255)
+            cv.rectangle(frame, (x1,y1), (x2,y2), color, 2)
+            label = f"{person['source']} {person['confidence']:.0%} | {'POSE OK' if strong else 'HOLD'}"
+            cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, (0,0,0), 3)
+            cv.putText(frame, label, (max(0,x1), max(80,y1-8)), cv.FONT_HERSHEY_SIMPLEX, .48, color, 1)
+            pose = person.get('skeleton', {})
+            for a, b in ((0,1),(0,2),(1,3),(2,4),(5,6),(5,7),(7,9),(6,8),(8,10),(5,11),(6,12),(11,12),(11,13),(13,15),(12,14),(14,16)):
+                if a in pose and b in pose:
+                    cv.line(frame, pose[a], pose[b], (255,180,0), 2)
+            for point in pose.values():
+                cv.circle(frame, point, 3, (0,255,255), -1)
+            if person['position'] is not None:
+                point = tuple(map(int, person['position']))
+                cv.circle(frame, point, 6, (255,255,0), 2)
+                cv.line(frame, (int(frame.shape[1]*(.5+self.args.forward_offset_x)), point[1]), point, (255,255,0), 1)
+
+    def check(self):
+        nav.body_key()
+        if self.shutdown.is_set() or time.monotonic() >= self.deadline:
+            raise nav.BodyAbort('Task canceled' if self.shutdown.is_set() else 'Recall phase timeout')
+        item, failed = self.camera.get()
+        if failed or item is None or time.monotonic() - item[1] > .8:
+            raise nav.BodyAbort('Camera unavailable')
+
+    def head(self, yaw):
+        self.check()
+        self.dog.head_move([[yaw, 0, 0]], immediately=True, speed=nav.HEAD_SPEED)
+        end = time.monotonic() + 5
+        while not self.dog.is_head_done():
+            self.check()
+            if time.monotonic() >= end:
+                raise nav.BodyAbort('Head timeout')
+            time.sleep(.02)
+        nav.current_yaw, nav.current_pitch = yaw, 0.0
+        return time.monotonic() + .15
+
+    def observe(self, after, seconds=2.5):
+        """Verify spatially consistent strong poses, not transient tracker IDs."""
+        end = time.monotonic() + seconds
+        votes, previous = 0, None
+        attempts = strong = 0
+        while time.monotonic() < end:
+            self.check()
+            item, _ = self.camera.get()
+            seq, captured, frame = item
+            if seq == self.last_frame or captured < after or time.monotonic()-captured > nav.MAX_FRAME_AGE:
+                time.sleep(.02)
+                continue
+            self.last_frame = seq
+            with self.inference_lock:
+                people = self.detector.detect(frame)
+            self.publish_preview(seq, captured, frame, people, 'SEARCH')
+            self.check()
+            attempts += 1
+            if len(people) > 1:
+                raise nav.BodyAbort('Multiple people; recall ambiguous')
+            if time.monotonic()-captured > nav.MAX_FRAME_AGE or len(people) != 1 or not people[0]['body_ok']:
+                votes, previous = 0, None
+                if people:
+                    print(f"POSE HOLD: {people[0]['source']} strong={people[0]['body_ok']}", flush=True)
+                continue
+            person = people[0]
+            x = float(person['position'][0]); width = frame.shape[1]
+            error = (x-width*(.5+self.args.forward_offset_x))/(width/2)
+            strong += 1
+            votes = votes+1 if previous is not None and abs(error-previous) <= .25 else 1
+            previous = error
+            if votes >= POSE_VOTES:
+                print(f'PERSON VERIFIED: {person["source"]}, error {error:+.2f}, votes {votes}', flush=True)
+                return error
+        print(f'NO VERIFIED POSE: yaw={nav.current_yaw:+.0f}, frames={attempts}, strong={strong}', flush=True)
+        return None
+
+    def clap_hint(self):
+        """Two separate, consistent sound events; not an acoustic clap classifier."""
+        self.head(0)
+        self.dog.body_stop()
+        if voice.ears is None:
+            print('CLAP: direction sensor unavailable; camera search', flush=True)
+            return None
+        self.status = 'CLAP - settling / clearing sensor'
+        try:
+            # Drain latched events and require a quiet period after the head stops.
+            voice.reset_sound_sensor()
+            quiet_since = time.monotonic()
+            quiet_deadline = quiet_since + 3.0
+            while time.monotonic() < quiet_deadline:
+                self.check()
+                if voice.ears.isdetected():
+                    voice.ears.read()
+                    quiet_since = time.monotonic()
+                if time.monotonic() - quiet_since >= CLAP_QUIET_SECONDS:
+                    break
+                time.sleep(.02)
+            else:
+                print('CLAP: background noise; using camera search', flush=True)
+                return None
+            voice.reset_sound_sensor()
+            self.status = 'CLAP NOW - twice, one second apart'
+            print('CLAP NOW: clap twice, about one second apart; waiting up to 8 seconds.', flush=True)
+            end = time.monotonic() + CLAP_WAIT_SECONDS
+            first = None
+            while time.monotonic() < end:
+                self.check()
+                now = time.monotonic()
+                if first is not None and now-first[0] > CLAP_MAX_GAP:
+                    first = None
+                    print('CLAP: first event expired; waiting for a new pair', flush=True)
+                if voice.ears.isdetected():
+                    raw = float(voice.ears.read())
+                    if math.isfinite(raw) and 0 <= raw < 360:
+                        angle = voice.calibrated_angle(raw)
+                        if first is None:
+                            first = (now, angle)
+                            print(f'CLAP CANDIDATE 1/2: {angle:+.1f} deg; waiting for second', flush=True)
+                        elif now-first[0] >= CLAP_MIN_GAP:
+                            delta = (angle-first[1]+180)%360-180
+                            if abs(delta) <= CLAP_ANGLE_TOLERANCE:
+                                hint = (first[1]+delta/2+180)%360-180
+                                print(f'SOUND HINT CONFIRMED: two events; heading {hint:+.1f} deg', flush=True)
+                                return hint
+                            print('CLAP: inconsistent directions; discarding pair', flush=True)
+                            first = None
+                    else:
+                        voice.reset_sound_sensor()
+                time.sleep(.02)
+        except nav.BodyAbort:
+            raise
+        except Exception as exc:
+            print(f'CLAP sensor error: {exc}; using camera search', flush=True)
+        print('CLAP: no confirmed pair; using camera search', flush=True)
+        return None
+
+    def recall(self):
+        self.deadline = time.monotonic() + SEARCH_SECONDS
+        self.status = 'STANDING / CALIBRATING'
+        bias = nav.prepare_body()
+        voice.current_posture = 'standing'
+        voice.last_head_pitch = 0
+        # Preparation does not consume the search budget.
+        search_deadline = time.monotonic() + SEARCH_SECONDS
+        self.deadline = search_deadline
+        alignment_deadline = None
+        def scan():
+            self.status = 'HEAD SEARCH'
+            for yaw in HEAD_SCAN:
+                candidate = self.observe(self.head(yaw))
+                if candidate is not None:
+                    return candidate
+            return None
+        candidate = scan()
+        hint_direction = None
+        if candidate is None and self.args.clap_assist:
+            angle = self.clap_hint()
+            self.check()
+            if angle is not None and abs(angle) > CLAP_FRONT_TOLERANCE:
+                hint_direction = 1 if angle > 0 else -1
+                print(f'CLAP SEARCH: {"RIGHT" if hint_direction > 0 else "LEFT"} first; camera confirmation required', flush=True)
+            elif angle is not None:
+                candidate = self.observe(self.head(0))
+        # Listening for the clap does not consume the search budget.
+        search_deadline = time.monotonic() + SEARCH_SECONDS
+        self.deadline = search_deadline
+        search_turns = align_turns = 0
+        relative_heading = travel = 0.0
+        sweeping_right = False
+        left_endpoint = None
+        while True:
+            self.check()
+            searching = candidate is None
+            if not searching:
+                if alignment_deadline is None:
+                    alignment_deadline = time.monotonic() + ALIGN_SECONDS
+                    self.deadline = alignment_deadline
+                    print('PERSON FOUND: separate alignment budget started', flush=True)
+                direction = heading_decision(nav.current_yaw, candidate, self.args.align_error)
+                if direction == 0:
+                    self.status = 'APPROACHING'
+                    print('RECALL: aligned; starting range-guided approach', flush=True)
+                    self.deadline = float('inf')
+                    return (nav.demo_forward(self.camera) if self.args.legacy_straight
+                            else heading_guided_forward(self.camera, bias, self))
+                if align_turns >= MAX_ALIGN_TURNS:
+                    raise nav.BodyAbort('Alignment turn limit; no forward movement')
+                align_turns += 1
+                self.status = 'ALIGNING RIGHT' if direction > 0 else 'ALIGNING LEFT'
+            else:
+                # Never start another search sweep after losing an acquired person.
+                # One bounded stationary head scan is attempted below after alignment turns.
+                if alignment_deadline is not None:
+                    self.head(0)
+                    return 'Person lost during alignment; no forward movement'
+                if (search_turns >= MAX_SEARCH_TURNS or travel >= MAX_SEARCH_TRAVEL_DEG
+                        or (hint_direction is not None and travel >= 360)
+                        or (left_endpoint is not None and relative_heading-left_endpoint >= 360)):
+                    self.head(0)
+                    return 'Person not found; no forward movement'
+                if hint_direction is not None:
+                    direction = hint_direction
+                else:
+                    direction, sweeping_right = search_direction(relative_heading, sweeping_right)
+                if hint_direction is None and sweeping_right and left_endpoint is None:
+                    left_endpoint = relative_heading
+                    print('SEARCH: left probe complete; sweeping RIGHT', flush=True)
+                search_turns += 1
+                self.status = 'BODY SEARCH RIGHT' if direction > 0 else 'BODY SEARCH LEFT'
+            self.head(0)
+            self.check()
+            print(self.status, flush=True)
+            rotation = nav.turn_body_cycle(direction, bias, self.camera)
+            if searching:
+                relative_heading += rotation
+                travel += abs(rotation)
+                print(f'SEARCH HEADING: {relative_heading:+.1f} deg; travel {travel:.1f} deg', flush=True)
+            candidate = self.observe(self.head(0), seconds=SEARCH_OBSERVE_SECONDS if searching else 2.5)
+            # At the left probe boundary, inspect both sides before reversing.
+            # On the right sweep, use head scans less often to save time.
+            if candidate is None and (not searching or
+                    (hint_direction is None and not sweeping_right and relative_heading <= -LEFT_PROBE_DEG) or
+                    search_turns % 5 == 0):
+                candidate = scan()
+
+    def posture(self, action, pitch, speed, name):
+        self.check()
+        self.dog.body_stop()
+        self.dog.head_move_raw([[0, 0, pitch]], immediately=False, speed=voice.HEAD_SPEED)
+        self.dog.do_action(action, step_count=voice.POSTURE_STEPS, speed=speed, pitch_comp=pitch)
+        end = time.monotonic()+10
+        while not self.dog.is_legs_done() or not self.dog.is_head_done():
+            self.check()
+            if time.monotonic() >= end:
+                raise nav.BodyAbort('Posture timeout')
+            time.sleep(.02)
+        voice.current_posture, voice.last_head_pitch = name, pitch
+        nav.current_yaw, nav.current_pitch = 0, pitch
+
+    def run_command(self, command):
+        self.deadline = float('inf')
+        self.status = command
+        try:
+            self.check()
+            if command == 'COME_HERE':
+                print('RECALL RESULT:', self.recall(), flush=True)
+            elif command in ('SIT','STAND','LIE_DOWN'):
+                action, pitch, speed, name = {'SIT':('sit',voice.SIT_PITCH,voice.SIT_SPEED,'sitting'), 'STAND':('stand',voice.STAND_PITCH,voice.STAND_SPEED,'standing'), 'LIE_DOWN':('lie',voice.LIE_PITCH,voice.LIE_SPEED,'lying')}[command]
+                self.posture(action,pitch,speed,name)
+            elif command in ('SHAKE','WAG_TAIL','BARK'):
+                # Existing V7 actions may block until their current action ends.
+                voice.execute_command(command)
+                self.check()
+            elif command in ('TURN_LEFT','TURN_RIGHT'):
+                bias=nav.prepare_body()
+                direction=1 if command=='TURN_RIGHT' else -1
+                angle=0
+                for _ in range(10):
+                    self.check()
+                    if angle>=80: break
+                    angle+=abs(nav.turn_body_cycle(direction,bias,self.camera))
+            else:
+                self.dog.body_stop()
+        except Exception as exc:
+            with self.lock:
+                if not (isinstance(exc, nav.BodyAbort) and str(exc) == 'Operator stop' and self.intentional_stop):
+                    self.intentional_stop = False
+                self.fault = True
+            print('TASK STOPPED:', exc, flush=True)
+            voice.current_posture = 'unknown'
+        finally:
+            try:
+                self.dog.body_stop()
+                if nav.body_cancel.is_set():
+                    self.dog.head_stop()
+            except Exception as exc:
+                with self.lock:
+                    self.fault = True
+                    self.intentional_stop = False
+                print('Motor cleanup fault:', exc, flush=True)
+            with self.lock:
+                if nav.body_cancel.is_set():
+                    self.fault = True
+                self.status = ('STOPPED - say Resume' if self.intentional_stop else 'FAULT - inspect, R to rearm') if self.fault else 'LISTENING'
+                self.busy.clear()
+            print(self.status, flush=True)
+
+    def stop(self, intentional=False):
+        with self.lock:
+            # A later voice stop must never downgrade an existing hardware fault.
+            self.intentional_stop = intentional and (not self.fault or self.intentional_stop)
+            nav.body_cancel.set()
+            self.fault = True
+            while True:
+                try: self.commands.get_nowait()
+                except queue.Empty: break
+            if not self.busy.is_set():
+                self.status = 'STOPPED - say Resume' if self.intentional_stop else 'FAULT - inspect, R to rearm'
+        print('STOP requested', flush=True)
+
+    def resume(self):
+        with self.lock:
+            if self.shutdown.is_set():
+                return
+            if self.busy.is_set():
+                print('Still stopping; say Resume again when stationary.', flush=True)
+                return
+            if not self.fault:
+                print('Already listening.', flush=True)
+                return
+            if not self.intentional_stop:
+                print('Safety fault: inspect robot and press R. Voice resume blocked.', flush=True)
+                return
+            try:
+                stationary = self.dog.is_legs_done() and self.dog.is_head_done()
+            except Exception as exc:
+                self.intentional_stop = False
+                print('Servo status fault:', exc, '; inspect and press R.', flush=True)
+                return
+            if not stationary:
+                print('Servos still busy; say Resume again when stationary.', flush=True)
+                return
+            nav.body_cancel.clear()
+            self.fault = False
+            self.intentional_stop = False
+            self.status = 'LISTENING'
+        print('VOICE RESUME: rearmed; waiting for a new command.', flush=True)
+
+    def dispatch(self, command):
+        if command in ('STOP','STAY'):
+            self.stop(intentional=True)
+            return
+        if command == 'RESUME':
+            self.resume()
+            return
+        with self.lock:
+            if self.fault:
+                print('Command ignored: say Resume.' if self.intentional_stop else 'Command ignored: safety fault; inspect and press R.', flush=True)
+                return
+            if self.busy.is_set() or self.shutdown.is_set():
+                return
+            try: self.commands.put_nowait(command)
+            except queue.Full: pass
+
+    def listen(self, recognizer):
+        # Reuse V7 audio stream, resampling, grammar and confidence checks.
+        while not self.shutdown.is_set():
+            try:
+                command = voice.listen_for_command(recognizer)
+                if command is not None and not self.shutdown.is_set():
+                    self.dispatch(command)
+            except Exception as exc:
+                print('VOICE ERROR:', exc, flush=True)
+                self.stop()
+                return
+
+    def loop(self):
+        self.preview_thread = threading.Thread(target=self.preview_loop, daemon=True)
+        self.preview_thread.start()
+        while not self.shutdown.is_set():
+            item, failed = self.camera.get()
+            if failed: raise RuntimeError('Camera failed')
+            if item is not None:
+                frame=item[2].copy()
+                note = 'LIVE | no current pose overlay'
+                with self.preview_lock:
+                    snapshot = self.preview
+                if snapshot is not None:
+                    _, captured, detected_frame, people, phase = snapshot
+                    age = time.monotonic()-captured
+                    phase_ok = ((phase == 'IDLE' and not self.busy.is_set()) or
+                                (phase == 'SEARCH' and self.busy.is_set() and self.status != 'APPROACHING') or
+                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING') or
+                                (phase == 'DEPTH' and self.busy.is_set()))
+                    if phase_ok and not self.fault and age <= .8:
+                        frame = detected_frame.copy()
+                        self.draw_detections(frame, people)
+                        note = f'{phase} | People: {len(people)} | frame {age*1000:.0f} ms old'
+                if self.status == 'APPROACHING' and not self.args.walk_preview:
+                    note = 'Range-guided walking | vision overlay paused'
+                cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,0,0),3)
+                cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
+                cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
+                cv.putText(frame,'SPACE stop | R rearm | Q quit',(10,55),cv.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
+                center = int(frame.shape[1] * (.5 + self.args.forward_offset_x))
+                cv.line(frame, (center, 65), (center, frame.shape[0]-1), (0, 255, 255), 1)
+                cv.imshow('PiDog integrated V1 - detection overlay',frame)
+            key=cv.waitKey(1)&255
+            if key in (ord('q'),27): break
+            if key==32: self.stop()
+            if key==ord('r') and not self.busy.is_set():
+                with self.lock:
+                    self.fault=False
+                    self.intentional_stop=False
+                    nav.body_cancel.clear()
+                    self.status='LISTENING'
+                print('Rearmed after operator inspection',flush=True)
+            if key==ord('g'): self.dispatch('COME_HERE')
+            if self.worker is not None and not self.worker.is_alive():
+                self.worker.join(); self.worker=None
+            if self.worker is None:
+                with self.lock:
+                    if not self.fault and not self.commands.empty():
+                        command=self.commands.get_nowait()
+                        nav.body_cancel.clear()
+                        self.busy.set()
+                        self.worker=threading.Thread(target=self.run_command,args=(command,))
+                        self.worker.start()
+            time.sleep(.015)
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--model',default=str(ROOT/'yolov8n-pose_ncnn_model'))
+    parser.add_argument('--stop-cm',type=float,default=None,
+                        help='Stop when the closest object in the forward depth corridor is this close (cm). Default 30 with --realsense, 45 otherwise')
+    parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
+                        help='Horizontal camera alignment offset as fraction of frame width')
+    parser.add_argument('--align-error',type=float,default=ALIGN_ERROR,
+                        help='Normalized initial alignment deadband; default .25')
+    parser.add_argument('--legacy-straight',action='store_true',
+                        help='Use original V6 range-only approach without heading correction')
+    parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
+    parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
+    parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
+    parser.add_argument('--realsense',action='store_true',help='Use aligned RealSense leg depth')
+    parser.add_argument('--walk-speed', type=int, default=None,
+                        help='Forward gait speed 30-98; RealSense default 70, regular default 98')
+    parser.add_argument('--turn-speed', type=int, default=None,
+                        help='Turn gait speed 30-98; RealSense default 65, regular default 98')
+    args=parser.parse_args()
+    args.walk_speed = args.walk_speed if args.walk_speed is not None else (70 if args.realsense else 98)
+    args.turn_speed = args.turn_speed if args.turn_speed is not None else (65 if args.realsense else 98)
+    if not 30 <= args.walk_speed <= 98 or not 30 <= args.turn_speed <= 98:
+        parser.error('Gait speeds must be between 30 and 98')
+    nav.BODY_WALK_SPEED = args.walk_speed
+    nav.BODY_TURN_SPEED = args.turn_speed
+    print(f'Gait speeds: forward {args.walk_speed}, turn {args.turn_speed}', flush=True)
+    if args.realsense and (args.legacy_straight or not args.walk_preview):
+        parser.error('--realsense requires visual approach and walking inference; omit --legacy-straight/--no-walk-preview')
+    nav.USE_REALSENSE=args.realsense
+    nav.target_depth_gate.enabled=args.realsense
+    if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
+        parser.error('--forward-offset-x must be between -.25 and .25')
+    if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
+        parser.error('--align-error must be between .12 and .30')
+    if args.stop_cm is None: args.stop_cm = 30.0 if args.realsense else 45.0
+    low = 30 if args.realsense else 45
+    if not math.isfinite(args.stop_cm) or not low<=args.stop_cm<=150: parser.error(f'--stop-cm must be {low}-150 cm')
+    if not callable(getattr(nav,'demo_forward',None)): parser.error('Install the working V6 demo approach file first')
+    voice.ENABLE_RGB=False; voice.rgb_available=False
+    nav.SUPERVISED_TURNS=True; nav.APPROACH_STOP_CM=args.stop_cm
+    nav.IMAGE_SIZE=320; nav.HEAD_SPEED=60
+    voice.SetLogLevel(-1)
+    voice.mic_device,voice.mic_rate=voice.find_microphone()
+    model=YOLO(args.model,task='pose')
+    speech=voice.Model(str(voice.MODEL_PATH))
+    # Extend the imported voice grammar only in this integrated program.
+    voice.COMMANDS['resume'] = 'RESUME'
+    voice.CONFIDENCE['RESUME'] = .85
+    recognizer=voice.KaldiRecognizer(speech,voice.VOSK_RATE,json.dumps(list(voice.COMMANDS)+['[unk]']))
+    recognizer.SetWords(True)
+    cap=nav.open_capture(nav.CAMERA_DEVICE,args.realsense)
+    if not cap.isOpened(): cap.release(); raise RuntimeError('Camera unavailable')
+    cap.set(cv.CAP_PROP_FRAME_WIDTH,640); cap.set(cv.CAP_PROP_FRAME_HEIGHT,480); cap.set(cv.CAP_PROP_BUFFERSIZE,1)
+    camera=nav.LatestCamera(cap)
+    dog=None; ctl=None
+    try:
+        dog=Pidog(); nav.my_dog=voice.my_dog=dog
+        voice.ears = next((v for v in vars(dog).values() if isinstance(v, voice.SoundDirection)), None)
+        print(f"Clap assist: {'ON' if args.clap_assist and voice.ears is not None else 'OFF / unavailable'}", flush=True)
+        dog.body_stop()
+        print('Supervised demo: clear ALL sides; person remains stationary. Range does not identify a person.')
+        input('Inspect stance and area, then press Enter: ')
+        ctl=Controller(args,model,camera,dog)
+        threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
+        print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
+        print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
+        print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
+        ctl.loop()
+    finally:
+        if ctl is not None:
+            ctl.shutdown.set(); ctl.stop()
+            if ctl.worker is not None: ctl.worker.join()
+            if ctl.preview_thread is not None: ctl.preview_thread.join()
+        camera.close(); cv.destroyAllWindows()
+        if dog is not None:
+            dog.body_stop(); dog.close()
+
+
+if __name__=='__main__':
+    main()
