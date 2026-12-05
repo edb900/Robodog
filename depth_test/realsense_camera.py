@@ -9,10 +9,10 @@ import time
 import numpy as np
 
 # Forward "corridor" used for closest-object ranging, as fractions of the frame:
-# (x0, x1, y0, y1). Centered, and it stops above the bottom of the image so the
-# floor in front of the robot is not mistaken for an obstacle. Tune with
-# depth_sense_test.py, which draws this box.
-CLOSEST_ROI = (0.25, 0.75, 0.15, 0.70)
+# (x0, x1, y0, y1). Centered and intentionally lifted to reduce
+# false floor detections while the dog walks. Tune with depth_sense_test.py,
+# which draws this box. If the robot misses low obstacles, lower y1 slightly.
+CLOSEST_ROI = (0.30, 0.70, 0.18, 0.58)
 CLOSEST_MAX_RANGE_M = 6.0      # pixels beyond this are ignored
 CLOSEST_MIN_VALID_FRAC = 0.10  # below this the corridor has no usable depth
 CLOSEST_PERCENTILE = 1.0       # 1st percentile: ignores speckle, keeps small real objects
@@ -263,7 +263,7 @@ def leg_pose(points, confidence, box):
     def ok(i):
         if (points is None or confidence is None or i >= len(points) or i >= len(confidence)
                 or not np.isfinite(points[i]).all() or not np.isfinite(confidence[i])
-                or confidence[i] < .35 or np.any(np.asarray(points[i]) <= 0)):
+                or confidence[i] < .5 or np.any(np.asarray(points[i]) <= 0)):
             return False
         x, y = points[i]
         return x1-.05*w <= x <= x2+.05*w and y1-.05*h <= y <= y2+.05*h
@@ -286,16 +286,16 @@ def leg_pose(points, confidence, box):
         return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", True, count
     # An isolated pair or a single plausible shin can guide the head,
     # but cannot authorize a body turn or forward gait.
-    if left or right:
-        k,a = (13,15) if left else (14,16)
-        return (points[k]+points[a])/2, "SHIN", False, count
     if knees or ankles:
         a,b = (13,14) if knees else (15,16)
         return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", False, count
+    if left or right:
+        k,a = (13,15) if left else (14,16)
+        return (points[k]+points[a])/2, "SHIN", False, count
     return None, "UNVERIFIED", False, count
 
 
-def leg_depth(frame, points, confidence, threshold=.35):
+def leg_depth(frame, points, confidence, threshold=.5):
     """Sample each visible shin, never the background between two legs.
 
     Legacy torso_* keys are retained for compatibility with the controller.

@@ -458,10 +458,10 @@ class Controller:
         last = -1
         # The RealSense stop gate is fed from the capture thread, so no YOLO
         # pass is needed to keep depth fresh; this loop is display-only.
-        while not self.shutdown.wait(.70):
+        while not self.shutdown.wait(.05):
             phase = ('IDLE' if not self.busy.is_set() else
                      'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
-            if phase is None or self.fault:
+            if phase is None:
                 continue
             item, failed = self.camera.get()
             if failed or item is None or item[0] == last:
@@ -904,10 +904,12 @@ class Controller:
                                 (phase == 'SEARCH' and self.busy.is_set() and self.status != 'APPROACHING') or
                                 (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING') or
                                 (phase == 'DEPTH' and self.busy.is_set()))
-                    if phase_ok and not self.fault and age <= .8:
+                    if phase_ok and age <= 3.0:
                         frame = detected_frame.copy()
                         self.draw_detections(frame, people)
                         note = f'{phase} | People: {len(people)} | frame {age*1000:.0f} ms old'
+                        if age > nav.MAX_FRAME_AGE:
+                            note += ' | STALE (display only)'
                 if self.status == 'APPROACHING' and not self.args.walk_preview:
                     note = 'Range-guided walking | vision overlay paused'
                     if self.args.realsense:
@@ -948,7 +950,7 @@ class Controller:
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--model',default=str(ROOT/'yolov8n-pose_ncnn_model'))
+    parser.add_argument('--model',default='yolo11n-pose.pt')
     parser.add_argument('--stop-cm',type=float,default=None,
                         help='Stop when the closest object in the forward depth corridor is this close (cm). Default 30 with --realsense, 45 otherwise')
     parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
