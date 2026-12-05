@@ -11,7 +11,7 @@ from realsense_camera import open_capture, leg_pose, leg_depth, draw_depth, clos
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default='yolo11n-pose.pt')
-    parser.add_argument('--imgsz', type=int, default=320)
+    parser.add_argument('--imgsz', type=int, default=416)
     parser.add_argument('--max-depth', type=float, default=4.0,
                         help='Depth visualization range in meters (does not limit measurements)')
     args = parser.parse_args()
@@ -37,13 +37,14 @@ def main():
                 for box, points, confidence in zip(boxes, xy, scores):
                     position, source, strong, _ = leg_pose(points, confidence, box)
                     measurement = leg_depth(frame, points, confidence)
+                    strong = (strong or source == "SHIN") and measurement["torso_depth_m"] is not None
                     people.append(measurement)
                     x1,y1,x2,y2 = map(int,box)
                     cv2.rectangle(display,(x1,y1),(x2,y2),(0,255,0),2)
                     cv2.putText(display, f'{source} | {"POSE OK" if strong else "WEAK POSE"}',
                                 (max(5,x1),max(60,y1-6)),cv2.FONT_HERSHEY_SIMPLEX,.45,(0,255,0),1)
                     for a,b in ((13,15),(14,16)):
-                        if confidence[a] >= .5 and confidence[b] >= .5:
+                        if confidence[a] >= .35 and confidence[b] >= .35:
                             cv2.line(display,tuple(points[a].astype(int)),tuple(points[b].astype(int)),(0,255,255),2)
             closest = closest_object(frame)
             draw_closest(display, measurement=closest)

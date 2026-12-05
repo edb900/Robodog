@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from realsense_camera import open_capture, leg_depth as torso_depth, draw_depth, TargetDepthGate
+from realsense_camera import open_capture, leg_depth as torso_depth, draw_depth, TargetDepthGate, leg_pose
 USE_REALSENSE = False
 target_depth_gate = TargetDepthGate()
 
@@ -33,8 +33,8 @@ FRAME_HEIGHT = 480
 
 IMAGE_SIZE = 320
 
-MIN_CONFIDENCE = 0.60
-KEYPOINT_CONFIDENCE = 0.55
+MIN_CONFIDENCE = 0.40
+KEYPOINT_CONFIDENCE = 0.35
 HUMAN_CONFIRMATIONS = 3
 LOWER_SOURCES = ("KNEES", "ANKLES", "SHIN")
 PARTIAL_PITCH_SCALE = 0.35
@@ -552,8 +552,17 @@ def detect_people(model, frame):
             position, source, body_ok, keypoint_count = validated_pose(
                 person_points, person_confidence, (x1,y1,x2,y2)
             )
+            measurement = torso_depth(frame, person_points, person_confidence)
+            if USE_REALSENSE:
+                position, source, body_ok, keypoint_count = leg_pose(
+                    person_points, person_confidence, (x1,y1,x2,y2))
+                # A single geometrically plausible shin is sufficient only
+                # when it also has valid aligned metric depth. No box-only motion.
+                if source == 'SHIN' and measurement['torso_depth_m'] is not None:
+                    body_ok = True
+                body_ok = body_ok and measurement['torso_depth_m'] is not None
             people.append({
-                **torso_depth(frame, person_points, person_confidence),
+                **measurement,
                 "id": track_id,
                 "box": (x1, y1, x2, y2),
                 "confidence": float(box.conf[0]),

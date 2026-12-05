@@ -15,6 +15,7 @@ from ultralytics import YOLO
 from pidog import Pidog
 import voice_commands_v7 as voice
 import body_alignment_v6 as nav
+from realsense_camera import closest_object, draw_closest
 
 ROOT = Path(__file__).resolve().parent
 MAX_SEARCH_TURNS = 36
@@ -133,7 +134,9 @@ def heading_guided_forward(camera, bias, controller):
         if controller.args.realsense and not for_turn:
             try:
                 return nav.target_depth_gate.check(0) * 100.0
-            except ValueError:
+            except ValueError as exc:
+                if "blind zone" in str(exc):
+                    return None
                 return None
         try:
             d = float(dog.read_distance())
@@ -148,6 +151,13 @@ def heading_guided_forward(camera, bias, controller):
         nonlocal near_since, confirmed_near
         if d is None:
             near_since = None
+            if controller.args.realsense:
+                try:
+                    nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
+                except ValueError as exc:
+                    if 'blind zone' in str(exc) or 'stop distance reached' in str(exc):
+                        print('Depth safety stop:', exc, flush=True)
+                        return True
             return False
         print(f'{"CLOSEST OBJECT (RealSense)" if controller.args.realsense else "PERSON RANGE (ultrasonic)"}: {d:.1f} cm', flush=True)
         if d <= nav.APPROACH_STOP_CM:
@@ -198,6 +208,8 @@ def heading_guided_forward(camera, bias, controller):
                         print(f'FILTERED STATIONARY RANGE: {window.median:.1f} cm', flush=True)
                         break
                     if now >= wait_until:
+                        if d is not None and d <= nav.APPROACH_STOP_CM + 15:
+                            return 'Stopped within clearance buffer'
                         raise nav.BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
                     time.sleep(poll_s)
                 check()
@@ -220,7 +232,9 @@ def heading_guided_forward(camera, bias, controller):
                     print('HOLD: clearance changed after vision; rechecking stationary', flush=True)
                     continue
                 if error is None:
-                    raise nav.BodyAbort('Approach: person lost; no further forward movement')
+                    return "Person lost; stopped without further movement"
+                if controller.person_depth_cm is not None and controller.person_depth_cm <= nav.APPROACH_STOP_CM:
+                    return stopping()
                 direction = heading_decision(0, error, controller.args.align_error)
                 print(f'VISUAL CHECK: error {error:+.2f}', flush=True)
                 if not direction:
@@ -272,7 +286,7 @@ def heading_guided_forward(camera, bias, controller):
             try:
                 nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
             except ValueError as exc:
-                if 'stop distance reached' in str(exc):
+                if 'stop distance reached' in str(exc) or 'blind zone' in str(exc):
                     return stopping()
                 raise nav.BodyAbort(str(exc)) from exc
             # Chain several gait steps when there is plenty of room: one extra
@@ -294,7 +308,7 @@ def heading_guided_forward(camera, bias, controller):
                 try:
                     nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
                 except ValueError as exc:
-                    if 'stop distance reached' in str(exc):
+                    if 'stop distance reached' in str(exc) or 'blind zone' in str(exc):
                         dog.body_stop()
                         return stopping()
                     raise nav.BodyAbort(str(exc)) from exc
@@ -427,6 +441,7 @@ class Controller:
         self.busy = threading.Event()
         self.lock = threading.Lock()
         self.last_frame = -1
+        self.person_depth_cm = None
         self.deadline = float('inf')
         self.preview = None
         self.preview_lock = threading.Lock()
@@ -470,6 +485,7 @@ class Controller:
     def draw_detections(self, frame, people):
         if self.args.realsense:
             nav.draw_depth(frame, people)
+            draw_closest(frame, measurement=closest_object(frame))
         for person in people:
             x1, y1, x2, y2 = person['box']
             strong = person['body_ok']
@@ -511,8 +527,9 @@ class Controller:
 
     def observe(self, after, seconds=2.5):
         """Verify spatially consistent strong poses, not transient tracker IDs."""
+        self.person_depth_cm = None
         end = time.monotonic() + seconds
-        votes, previous = 0, None
+        votes, previous, previous_depth = 0, None, None
         attempts = strong = 0
         while time.monotonic() < end:
             self.check()
@@ -530,7 +547,7 @@ class Controller:
             if len(people) > 1:
                 raise nav.BodyAbort('Multiple people; recall ambiguous')
             if time.monotonic()-captured > nav.MAX_FRAME_AGE or len(people) != 1 or not people[0]['body_ok']:
-                votes, previous = 0, None
+                votes, previous, previous_depth = 0, None, None
                 if people:
                     print(f"POSE HOLD: {people[0]['source']} strong={people[0]['body_ok']}", flush=True)
                 continue
@@ -538,10 +555,14 @@ class Controller:
             x = float(person['position'][0]); width = frame.shape[1]
             error = (x-width*(.5+self.args.forward_offset_x))/(width/2)
             strong += 1
-            votes = votes+1 if previous is not None and abs(error-previous) <= .25 else 1
-            previous = error
+            depth = person.get('torso_depth_m')
+            consistent_depth = (not self.args.realsense or
+                                (depth is not None and previous_depth is not None and abs(depth-previous_depth) <= .25))
+            votes = votes+1 if previous is not None and abs(error-previous) <= .25 and consistent_depth else 1
+            previous, previous_depth = error, depth
             if votes >= POSE_VOTES:
-                print(f'PERSON VERIFIED: {person["source"]}, error {error:+.2f}, votes {votes}', flush=True)
+                self.person_depth_cm = depth * 100 if depth is not None else None
+                print(f'PERSON VERIFIED: {person["source"]}, error {error:+.2f}, votes {votes}, RealSense leg depth {depth*100:.1f} cm' if depth is not None else f'PERSON VERIFIED: {person["source"]}, error {error:+.2f}, votes {votes}', flush=True)
                 return error
         print(f'NO VERIFIED POSE: yaw={nav.current_yaw:+.0f}, frames={attempts}, strong={strong}', flush=True)
         return None
@@ -709,6 +730,43 @@ class Controller:
         voice.current_posture, voice.last_head_pitch = name, pitch
         nav.current_yaw, nav.current_pitch = 0, pitch
 
+    def manual_walk(self, action):
+        """One supervised gait cycle; no person lock needed for manual motion."""
+        self.deadline = time.monotonic() + 25
+        if action == 'backward' and not self.args.allow_backward:
+            print('Backward disabled: restart with --allow-backward only after checking rear clearance.', flush=True)
+            return
+        self.head(0)
+        if voice.current_posture != 'standing':
+            self.posture('stand', 0, voice.STAND_SPEED, 'standing')
+        # Rear clearance cannot be measured by a forward-facing camera.
+        if action == 'backward':
+            print('SUPERVISED BACKWARD: confirm rear is clear; one cycle only', flush=True)
+        def guard():
+            self.check()
+            if self.args.realsense:
+                try:
+                    nav.target_depth_gate.check(self.args.stop_cm + 15 if action == 'forward' else 0)
+                except ValueError as exc:
+                    raise nav.BodyAbort(str(exc)) from exc
+            else:
+                raise nav.BodyAbort('Manual walking requires RealSense')
+        try:
+            guard()
+            if not self.dog.is_legs_done() or not self.dog.is_head_done():
+                raise nav.BodyAbort('Servos busy')
+            self.dog.do_action(action, step_count=1, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
+            end = time.monotonic() + nav.BODY_TURN_TIMEOUT
+            while True:
+                guard()
+                if self.dog.is_legs_done():
+                    break
+                if time.monotonic() >= end:
+                    raise nav.BodyAbort('Manual gait timeout')
+                time.sleep(.02)
+        finally:
+            self.dog.body_stop()
+
     def run_command(self, command):
         self.deadline = float('inf')
         self.status = command
@@ -723,6 +781,8 @@ class Controller:
                 # Existing V7 actions may block until their current action ends.
                 voice.execute_command(command)
                 self.check()
+            elif command in ('MOVE_FORWARD','MOVE_BACKWARD'):
+                self.manual_walk('forward' if command == 'MOVE_FORWARD' else 'backward')
             elif command in ('TURN_LEFT','TURN_RIGHT'):
                 bias=nav.prepare_body()
                 direction=1 if command=='TURN_RIGHT' else -1
@@ -853,6 +913,8 @@ class Controller:
                     if self.args.realsense:
                         c = nav.target_depth_gate.closest_cm()
                         note += ' | closest ' + (f'{c:.0f} cm' if c is not None else 'n/a')
+                if self.args.realsense and 'People:' not in note:
+                    draw_closest(frame, measurement=closest_object(frame))
                 cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,0,0),3)
                 cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
                 cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
@@ -898,7 +960,9 @@ def main():
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=None, help='Show skeleton during walking (default: off with --realsense, on otherwise); inference while walking costs CPU')
     parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
-    parser.add_argument('--realsense',action='store_true',help='Use aligned RealSense leg depth')
+    parser.add_argument('--realsense',action=argparse.BooleanOptionalAction,default=True,help='Use aligned RealSense leg depth (default)')
+    parser.add_argument('--allow-backward',action='store_true',help='Allow supervised one-cycle reverse motion; no rear sensor')
+    parser.add_argument('--imgsz',type=int,default=416,choices=[320,416,640])
     parser.add_argument('--steps-per-cycle',type=int,default=None,
                         help='Max forward gait steps chained between visual re-checks (1-6). Default 4')
     parser.add_argument('--step-headroom-cm',type=float,default=25.0,
@@ -933,13 +997,15 @@ def main():
     if not callable(getattr(nav,'demo_forward',None)): parser.error('Install the working V6 demo approach file first')
     voice.ENABLE_RGB=False; voice.rgb_available=False
     nav.SUPERVISED_TURNS=True; nav.APPROACH_STOP_CM=args.stop_cm
-    nav.IMAGE_SIZE=320; nav.HEAD_SPEED=60
+    nav.IMAGE_SIZE=args.imgsz; nav.HEAD_SPEED=60
+    nav.MAX_FRAME_AGE=.8
     voice.SetLogLevel(-1)
     voice.mic_device,voice.mic_rate=voice.find_microphone()
     model=YOLO(args.model,task='pose')
     speech=voice.Model(str(voice.MODEL_PATH))
     # Extend the imported voice grammar only in this integrated program.
-    voice.COMMANDS['resume'] = 'RESUME'
+    voice.COMMANDS.update({'resume':'RESUME', 'move forward':'MOVE_FORWARD', 'go forward':'MOVE_FORWARD', 'walk forward':'MOVE_FORWARD', 'forward':'MOVE_FORWARD', 'move backward':'MOVE_BACKWARD', 'move backwards':'MOVE_BACKWARD', 'go back':'MOVE_BACKWARD', 'walk backward':'MOVE_BACKWARD', 'backward':'MOVE_BACKWARD'})
+    voice.CONFIDENCE.update({'MOVE_FORWARD':.75,'MOVE_BACKWARD':.80})
     voice.CONFIDENCE['RESUME'] = .85
     recognizer=voice.KaldiRecognizer(speech,voice.VOSK_RATE,json.dumps(list(voice.COMMANDS)+['[unk]']))
     recognizer.SetWords(True)
@@ -959,7 +1025,7 @@ def main():
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
         print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
-        print('Say Come here, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
+        print('Say Come here, Move forward, Move backward, Turn left/right, Stand, Sit, Lie down, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:

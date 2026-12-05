@@ -263,7 +263,7 @@ def leg_pose(points, confidence, box):
     def ok(i):
         if (points is None or confidence is None or i >= len(points) or i >= len(confidence)
                 or not np.isfinite(points[i]).all() or not np.isfinite(confidence[i])
-                or confidence[i] < .5 or np.any(np.asarray(points[i]) <= 0)):
+                or confidence[i] < .35 or np.any(np.asarray(points[i]) <= 0)):
             return False
         x, y = points[i]
         return x1-.05*w <= x <= x2+.05*w and y1-.05*h <= y <= y2+.05*h
@@ -286,16 +286,16 @@ def leg_pose(points, confidence, box):
         return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", True, count
     # An isolated pair or a single plausible shin can guide the head,
     # but cannot authorize a body turn or forward gait.
-    if knees or ankles:
-        a,b = (13,14) if knees else (15,16)
-        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", False, count
     if left or right:
         k,a = (13,15) if left else (14,16)
         return (points[k]+points[a])/2, "SHIN", False, count
+    if knees or ankles:
+        a,b = (13,14) if knees else (15,16)
+        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", False, count
     return None, "UNVERIFIED", False, count
 
 
-def leg_depth(frame, points, confidence, threshold=.5):
+def leg_depth(frame, points, confidence, threshold=.35):
     """Sample each visible shin, never the background between two legs.
 
     Legacy torso_* keys are retained for compatibility with the controller.
