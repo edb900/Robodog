@@ -166,6 +166,10 @@ def heading_guided_forward(camera, bias, controller):
             near_since = None
         return False
 
+    # RealSense depth is already filtered per frame (min of last 3), so stationary
+    # confirmation can poll quickly instead of every 0.2 s.
+    poll_s = 0.05 if controller.args.realsense else nav.CLEARANCE_POLL_INTERVAL
+
     def stopping():
         print('DEMO: STOPPING DISTANCE REACHED', flush=True)
         return 'Stopping distance reached'
@@ -195,7 +199,7 @@ def heading_guided_forward(camera, bias, controller):
                         break
                     if now >= wait_until:
                         raise nav.BodyAbort('Demo approach: stationary clearance unavailable; inspect and rearm')
-                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                    time.sleep(poll_s)
                 check()
                 if not dog.is_legs_done() or not dog.is_head_done():
                     raise nav.BodyAbort('Demo approach: servos busy')
@@ -239,7 +243,7 @@ def heading_guided_forward(camera, bias, controller):
                         break
                     if time.monotonic() >= clear_until:
                         raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
-                    time.sleep(nav.CLEARANCE_POLL_INTERVAL)
+                    time.sleep(poll_s)
                 # Reverify the person after waiting; never turn on a stale pose.
                 controller.status = 'VISUAL ALIGNMENT'
                 error = controller.observe(time.monotonic(), seconds=2.5)
@@ -268,18 +272,31 @@ def heading_guided_forward(camera, bias, controller):
             try:
                 nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
             except ValueError as exc:
+                if 'stop distance reached' in str(exc):
+                    return stopping()
                 raise nav.BodyAbort(str(exc)) from exc
-            print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
+            # Chain several gait steps when there is plenty of room: one extra
+            # step per --step-headroom-cm beyond the resume distance. Range is
+            # still checked every ~50 ms and body_stop() cancels queued steps.
+            steps = 1
+            d_now = distance()
+            if d_now is not None and controller.args.steps_per_cycle > 1:
+                headroom = d_now - (nav.APPROACH_STOP_CM + 15)
+                steps = max(1, min(controller.args.steps_per_cycle, 1 + int(headroom // controller.args.step_headroom_cm)))
+            print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} ({steps} step{"s" if steps != 1 else ""}) - SPACE STOPS', flush=True)
             controller.status = 'APPROACHING'
             estimate.begin()
             gait_start = time.monotonic()
-            dog.do_action('forward', step_count=1, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
+            dog.do_action('forward', step_count=steps, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
             interrupted = False
             while True:
                 now = check()
                 try:
                     nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
                 except ValueError as exc:
+                    if 'stop distance reached' in str(exc):
+                        dog.body_stop()
+                        return stopping()
                     raise nav.BodyAbort(str(exc)) from exc
                 d = distance()
                 if observe(d):
@@ -291,9 +308,14 @@ def heading_guided_forward(camera, bias, controller):
                 estimate.sample()
                 if abs(estimate.angle) > 35:
                     raise nav.BodyAbort('Approach: excessive gait rotation')
+                if steps > 1 and abs(estimate.angle) > 1.5 * HEADING_DEADBAND:
+                    # Drifting during a multi-step chain: stop and re-verify visually.
+                    dog.body_stop()
+                    print(f'Multi-step chain ended early: heading drift {estimate.angle:+.1f} deg', flush=True)
+                    break
                 if dog.is_legs_done():
                     break
-                if now - gait_start > nav.BODY_TURN_TIMEOUT:
+                if now - gait_start > nav.BODY_TURN_TIMEOUT * steps:
                     raise nav.BodyAbort('Demo approach: gait timeout')
                 time.sleep(.05)
             if interrupted:
@@ -417,12 +439,13 @@ class Controller:
             self.preview = (seq, captured, frame, people, phase)
 
     def preview_loop(self):
-        """Detection overlay; RealSense walking also refreshes the torso depth gate."""
+        """Display-only detection overlay."""
         last = -1
-        while not self.shutdown.wait(.10 if self.args.realsense else .70):
+        # The RealSense stop gate is fed from the capture thread, so no YOLO
+        # pass is needed to keep depth fresh; this loop is display-only.
+        while not self.shutdown.wait(.70):
             phase = ('IDLE' if not self.busy.is_set() else
-                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else
-                     'DEPTH' if self.args.realsense else None)
+                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
             if phase is None or self.fault:
                 continue
             item, failed = self.camera.get()
@@ -827,6 +850,9 @@ class Controller:
                         note = f'{phase} | People: {len(people)} | frame {age*1000:.0f} ms old'
                 if self.status == 'APPROACHING' and not self.args.walk_preview:
                     note = 'Range-guided walking | vision overlay paused'
+                    if self.args.realsense:
+                        c = nav.target_depth_gate.closest_cm()
+                        note += ' | closest ' + (f'{c:.0f} cm' if c is not None else 'n/a')
                 cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,0,0),3)
                 cv.putText(frame, note, (10, frame.shape[0]-12), cv.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
                 cv.putText(frame,self.status,(10,28),cv.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
@@ -869,30 +895,38 @@ def main():
                         help='Normalized initial alignment deadband; default .25')
     parser.add_argument('--legacy-straight',action='store_true',
                         help='Use original V6 range-only approach without heading correction')
-    parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
+    parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=None, help='Show skeleton during walking (default: off with --realsense, on otherwise); inference while walking costs CPU')
     parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
     parser.add_argument('--realsense',action='store_true',help='Use aligned RealSense leg depth')
+    parser.add_argument('--steps-per-cycle',type=int,default=None,
+                        help='Max forward gait steps chained between visual re-checks (1-6). Default 4')
+    parser.add_argument('--step-headroom-cm',type=float,default=25.0,
+                        help='Open range needed per extra chained step (default 25 cm). Lower = longer chains')
     parser.add_argument('--walk-speed', type=int, default=None,
-                        help='Forward gait speed 30-98; RealSense default 70, regular default 98')
+                        help='Forward gait speed 30-100 (default 100, the robot_hat maximum)')
     parser.add_argument('--turn-speed', type=int, default=None,
-                        help='Turn gait speed 30-98; RealSense default 65, regular default 98')
+                        help='Turn gait speed 30-100 (default 100, the robot_hat maximum)')
     args=parser.parse_args()
-    args.walk_speed = args.walk_speed if args.walk_speed is not None else (70 if args.realsense else 98)
-    args.turn_speed = args.turn_speed if args.turn_speed is not None else (65 if args.realsense else 98)
-    if not 30 <= args.walk_speed <= 98 or not 30 <= args.turn_speed <= 98:
-        parser.error('Gait speeds must be between 30 and 98')
+    args.walk_speed = args.walk_speed if args.walk_speed is not None else 100
+    args.turn_speed = args.turn_speed if args.turn_speed is not None else 100
+    if not 30 <= args.walk_speed <= 100 or not 30 <= args.turn_speed <= 100:
+        parser.error('Gait speeds must be between 30 and 100')
     nav.BODY_WALK_SPEED = args.walk_speed
     nav.BODY_TURN_SPEED = args.turn_speed
     print(f'Gait speeds: forward {args.walk_speed}, turn {args.turn_speed}', flush=True)
-    if args.realsense and (args.legacy_straight or not args.walk_preview):
-        parser.error('--realsense requires visual approach and walking inference; omit --legacy-straight/--no-walk-preview')
+    if args.walk_preview is None: args.walk_preview = not args.realsense
+    if args.realsense and args.legacy_straight:
+        parser.error('--realsense requires visual approach; omit --legacy-straight')
     nav.USE_REALSENSE=args.realsense
     nav.target_depth_gate.enabled=args.realsense
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
         parser.error('--forward-offset-x must be between -.25 and .25')
     if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
         parser.error('--align-error must be between .12 and .30')
+    if args.steps_per_cycle is None: args.steps_per_cycle = 4
+    if not math.isfinite(args.step_headroom_cm) or not 10 <= args.step_headroom_cm <= 100: parser.error('--step-headroom-cm must be 10-100')
+    if not 1 <= args.steps_per_cycle <= 6: parser.error('--steps-per-cycle must be 1-6')
     if args.stop_cm is None: args.stop_cm = 30.0 if args.realsense else 45.0
     low = 30 if args.realsense else 45
     if not math.isfinite(args.stop_cm) or not low<=args.stop_cm<=150: parser.error(f'--stop-cm must be {low}-150 cm')

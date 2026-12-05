@@ -47,3 +47,19 @@ Run:
 sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 30 --supervised
 
 Hardware to verify: the RealSense's minimum range (about 20-30 cm depending on the model and resolution) is at the same distance as the 30 cm target, the distance is measured from the camera, not the front of the body, and the gait takes a few more centimetres to stop. Check real stopping distance with a ruler and raise `--stop-cm` if it overshoots.
+
+## Faster gait update
+
+The servo speed is capped at 100 by robot_hat (the old default was 98), so most of the gain comes from walking more and standing less:
+- Forward and turn speed default to 100 (`--walk-speed`, `--turn-speed`, range 30-100).
+- Up to `--steps-per-cycle` (default 4) gait steps are queued back to back in one cycle, so the gait runs continuously instead of one step then a stop for range polling and pose checks. One extra step is allowed per `--step-headroom-cm` (default 25 cm) of open range above stop + 15 cm; near the target it drops to a single step.
+- Depth is checked about every 50 ms during the chain and a stop cancels the queued steps. If gyro heading drift passes 15 degrees it stops and re-checks the person visually.
+- Standing range polling is 0.05 s with --realsense, no YOLO runs just to refresh depth, and walking-preview inference is off by default with --realsense (`--walk-preview` turns it on).
+- Reaching the stop distance ends the approach normally instead of raising an abort.
+
+Tuning: lower `--steps-per-cycle` (or raise `--step-headroom-cm`) if it overshoots the stop distance or drifts; lower `--walk-speed` if the camera shakes or the legs lose the person.
+
+Run:
+sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 30 --supervised
+
+Hardware-free tests pass; gait timing needs a trial on the Pi.
