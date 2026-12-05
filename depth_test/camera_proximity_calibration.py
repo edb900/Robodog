@@ -6,7 +6,7 @@ import math
 import statistics
 import time
 from pathlib import Path
-from realsense_camera import open_capture, torso_depth
+from realsense_camera import open_capture, leg_depth as torso_depth
 import cv2
 from ultralytics import YOLO
 
@@ -30,7 +30,7 @@ def main():
     try:
         with open(args.output,'w',newline='') as f:
             writer = csv.writer(f)
-            writer.writerow(['distance_cm','trial','frame','width','height',*PAIRS,'box_width','box_height','realsense_torso_depth_m'])
+            writer.writerow(['distance_cm','trial','frame','width','height',*PAIRS,'box_width','box_height','realsense_leg_depth_m'])
             print('Keep head neutral, robot stationary and camera in recall position. No motors are controlled.')
             for distance in (50, 150, 250):
                 for trial in (1,2):

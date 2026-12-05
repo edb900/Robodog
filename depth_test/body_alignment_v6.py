@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from realsense_camera import open_capture, torso_depth, draw_depth, TargetDepthGate
+from realsense_camera import open_capture, leg_depth as torso_depth, draw_depth, TargetDepthGate
 USE_REALSENSE = False
 target_depth_gate = TargetDepthGate()
 
@@ -323,22 +323,7 @@ def validated_pose(points, confidence, box):
             return False
         delta = np.linalg.norm(points[a]-points[b])
         return .025*w <= delta <= 1.1*max(w,h)
-    eyes, ears = pair(1,2), pair(3,4)
-    shoulders, hips = pair(5,6), pair(11,12)
-    face_count = sum(ok(i) for i in range(5))
     count = sum(ok(i) for i in range(17))
-    # Face evidence requires a pair or several landmarks, not a lone nose.
-    face_ok = eyes or ears or (ok(0) and face_count >= 3)
-    # Partial torso evidence must include additional distinct landmarks.
-    torso_ok = (shoulders and hips) or ((shoulders or hips) and count >= 5
-                and sum(ok(i) for i in range(5,17)) >= 4)
-    body_ok = torso_ok or (face_ok and shoulders and count >= 5)
-    if face_ok:
-        position, source = get_head_position(points, confidence)
-        if position is not None:
-            return position, source, body_ok, count
-    # Prefer lower landmarks when shoulders are cropped out and the
-    # lower-body geometry is supported. Keep the original strong-pose gate.
     knees, ankles = pair(13,14), pair(15,16)
     def shin(k, a):
         if not (ok(k) and ok(a)):
@@ -347,13 +332,9 @@ def validated_pose(points, confidence, box):
         return .08*h <= dy <= .98*h and abs(dx) <= max(.65*w, dy)
     left, right = shin(13,15), shin(14,16)
     lower_ok = (knees or ankles) and (left or right) and sum(ok(i) for i in (13,14,15,16)) >= 3
-    if torso_ok and shoulders:
-        return (points[5]+points[6])/2, "SHOULDERS", body_ok, count
     if lower_ok:
         a,b = (13,14) if knees else (15,16)
         return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", True, count
-    if torso_ok:
-        return (points[11]+points[12])/2, "HIPS", body_ok, count
     # An isolated pair or a single plausible shin can guide the head,
     # but cannot authorize a body turn or forward gait.
     if knees or ankles:
