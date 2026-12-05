@@ -153,8 +153,7 @@ SENSOR_FAULT_TIMEOUT = 10.0  # continuous invalid readings, not intermittent mis
 ARM_WAIT_TIMEOUT = 30.0
 PREPARE_CLEARANCE_TIMEOUT = 20.0
 CLEARANCE_POLL_INTERVAL = 0.20
-BODY_TURN_SPEED = 98  # Integrated main can override turn and walk speeds independently.
-BODY_WALK_SPEED = 98
+BODY_TURN_SPEED = 98  # Previously tested V7 gait speed
 BODY_TURN_TIMEOUT = 10.0
 GYRO_AXIS, GYRO_SIGN, GYRO_LSB_PER_DPS = 0, 1, 16.4
 
@@ -822,9 +821,6 @@ def turn_body_cycle(direction, bias, camera):
     if not my_dog.is_legs_done() or not my_dog.is_head_done():
         raise BodyAbort("Servos still moving")
     rotation = 0.0
-    previous_rate = (gyro_rate() - bias) * GYRO_SIGN
-    if not math.isfinite(previous_rate) or abs(previous_rate) > 300:
-        raise BodyAbort("Turn: invalid gyro rate")
     start = previous = time.monotonic()
     action = 'turn_right' if direction > 0 else 'turn_left'
     try:
@@ -845,14 +841,8 @@ def turn_body_cycle(direction, bias, camera):
                 raise BodyAbort("Camera unavailable during turn")
             if now - start > BODY_TURN_TIMEOUT:
                 raise BodyAbort("Turn timed out")
-            rate = (gyro_rate() - bias) * GYRO_SIGN
-            dt = now - previous
-            if not math.isfinite(rate) or abs(rate) > 300:
-                raise BodyAbort("Turn: invalid gyro rate")
-            if not 0 <= dt <= .30:
-                raise BodyAbort("Turn: gyro sample gap; inspect and rearm")
-            rotation += .5 * (previous_rate + rate) * dt
-            previous, previous_rate = now, rate
+            rotation += (gyro_rate() - bias) * GYRO_SIGN * (now - previous)
+            previous = now
             # Abnormal rotation guard; a mid-gait stop may affect balance.
             if abs(rotation) > 50 or rotation * direction < -5:
                 raise BodyAbort(f"Unexpected rotation: {rotation:.1f} deg")
@@ -944,7 +934,7 @@ def forward_cycle(camera):
     start = time.monotonic()
     try:
         print('FORWARD GAIT START - SPACE STOPS', flush=True)
-        my_dog.do_action('forward', step_count=1, speed=BODY_WALK_SPEED, pitch_comp=0)
+        my_dog.do_action('forward', step_count=1, speed=BODY_TURN_SPEED, pitch_comp=0)
         while True:
             guard()
             if my_dog.is_legs_done():
@@ -1043,7 +1033,7 @@ def demo_forward(camera):
             if d is None or d < APPROACH_STOP_CM + 15:
                 raise BodyAbort('Demo approach: clearance changed before gait')
             print(f'FORWARD GAIT START {cycle + 1}/{DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
-            my_dog.do_action('forward', step_count=1, speed=BODY_WALK_SPEED, pitch_comp=0)
+            my_dog.do_action('forward', step_count=1, speed=BODY_TURN_SPEED, pitch_comp=0)
             gait_start = time.monotonic()
             while True:
                 now = check()

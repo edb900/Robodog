@@ -16,34 +16,20 @@ sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --
 
 Camera must move with the head for the existing search to work. Hardware testing is still required. Software tests use synthetic frames and mocked hardware.
 
-## Motion timing update and standalone depth test
+## Movement code is the original
 
-Integrated main defaults to forward speed 70 and turn speed 65 with --realsense; regular camera mode retains 98. Override with --walk-speed and --turn-speed (30-98). These are trial tuning values, not hardware-validated stability guarantees. Existing visual pauses, emergency stops, 50-degree absolute rotation guard, and 5-degree reverse rotation guard remain. Turn integration now uses trapezoidal sampling and rejects invalid gyro rates or sampling gaps over 0.30 seconds. This does not correct an incorrect gyro axis, sign, slipping feet, or excess camera load.
+All movement settings and logic are back to your original working code: gait speed 98 for forward and turn (BODY_TURN_SPEED), one gait step per approach cycle, 0.2 s stationary range polling, the original turn gyro integration, the original idle/walk preview loop, and walk preview on by default. The `--walk-speed`, `--turn-speed` and `--steps-per-cycle` options are removed.
 
-Close other camera applications and run the motor-free depth preview:
-sudo "$(which python)" depth_sense_test.py --model yolo11n-pose.pt --imgsz 320
+What stays from the RealSense work:
+- RealSense capture (`--realsense`) and leg/knee pose tracking.
+- Forward motion is gated by the closest object in a forward depth corridor (`closest_object()` and `TargetDepthGate` in realsense_camera.py), fed by the capture thread every frame. `--stop-cm` accepts 30-150 with --realsense (default 30; 45 otherwise).
+- Depth older than 0.25 s, or no usable depth, blocks forward motion; an object that vanishes while close is treated as inside the camera's minimum range. Reaching the stop distance ends the approach normally.
+- Ultrasonic is still used for turn clearance.
 
-The test shows color and aligned depth side by side, leg distance in m/cm, and frame age after inference. Values are measured camera-forward Z at the shin, not a distance estimated from person size. Black depth pixels have no reading. A STALE label means the frame exceeds the 0.8-second motion freshness limit. It labels multiple people without choosing a follow target. Q or Escape exits. Only realsense_camera.py and the working YOLO pose model are needed alongside the test; no robot modules are imported.
-
-Run integrated main:
-sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 60 --supervised --walk-speed 70 --turn-speed 65
-
-Validation: 16 hardware-free tests and syntax checks passed. Physical movement and camera preview require testing on the Pi.
-
-## Closest-object stop (30 cm) update
-
-Forward motion is now gated by the closest object in a forward depth corridor, not by the shin keypoints. YOLO still finds the legs/knees and drives alignment and turning, but a missed keypoint, a low-confidence frame or a second person in view no longer cancels the approach.
-
-- `closest_object()` in realsense_camera.py reads the aligned depth image inside `CLOSEST_ROI` (centre 50% of the width, 15-70% of the height, so the floor at the bottom of the image is ignored) and takes the 1st percentile of valid depth. A few flying pixels cannot trigger a stop.
-- `TargetDepthGate.observe_frame()` is fed by the capture thread on every frame. `check()` stops if any of the last 3 frames is at or below `--stop-cm`.
-- Depth older than 0.25 s, or a corridor with no usable depth, blocks forward motion.
-- If a close reading (under about 70 cm) is followed by no depth at all, it is treated as "object inside the camera's minimum range" and the robot stops.
-- `--stop-cm` accepts 30-150 with `--realsense` (default 30). Ultrasonic is still used only for turn clearance.
-
-Tune with the motor-free preview. It draws the corridor (magenta) and prints the closest reading:
+Motor-free depth preview, which draws the corridor and prints the closest reading:
 sudo "$(which python)" depth_sense_test.py --model yolo11n-pose.pt --imgsz 320
 
 Run:
 sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 30 --supervised
 
-Hardware to verify: the RealSense's minimum range (about 20-30 cm depending on the model and resolution) is at the same distance as the 30 cm target, the distance is measured from the camera, not the front of the body, and the gait takes a few more centimetres to stop. Check real stopping distance with a ruler and raise `--stop-cm` if it overshoots.
+Hardware-free tests pass; physical movement needs testing on the Pi.
