@@ -2,10 +2,25 @@
 Depth is forward Z in meters. No motors, inference, or fallback distance guesses.
 ColorDepthFrame metadata survives .copy(); do not resize/flip before sampling.
 """
+import collections
 import math
 import threading
 import time
 import numpy as np
+
+# Forward "corridor" used for closest-object ranging, as fractions of the frame:
+# (x0, x1, y0, y1). Centered, and it stops above the bottom of the image so the
+# floor in front of the robot is not mistaken for an obstacle. Tune with
+# depth_sense_test.py, which draws this box.
+CLOSEST_ROI = (0.25, 0.75, 0.15, 0.70)
+CLOSEST_MAX_RANGE_M = 6.0      # pixels beyond this are ignored
+CLOSEST_MIN_VALID_FRAC = 0.10  # below this the corridor has no usable depth
+CLOSEST_PERCENTILE = 1.0       # 1st percentile: ignores speckle, keeps small real objects
+CLOSEST_MAX_AGE_S = 0.25       # depth older than this cannot authorize motion
+CLOSEST_WINDOW = 3             # stop if ANY of the last N frames is at/below the stop distance
+STOP_MARGIN_CM = 0.5           # absorbs depth quantization/float rounding at the threshold
+BLIND_ZONE_HOLD_S = 1.0        # remember a near reading this long if depth then vanishes
+BLIND_ZONE_NEAR_CM = 70.0      # ...and treat vanishing depth as "too close" if it was this near
 
 
 class ColorDepthFrame(np.ndarray):
@@ -105,6 +120,46 @@ def torso_depth(frame, points, confidence, threshold=.5):
     return result
 
 
+def closest_object(frame, roi=CLOSEST_ROI):
+    """Nearest object in the forward corridor from the aligned depth image.
+
+    Independent of YOLO: anything solid (person, chair, wall) counts. Returns
+    {'cm', 'valid_frac', 'captured'}; cm is None when the corridor has too few
+    valid pixels (no reading, or an object inside the camera's minimum range).
+    """
+    result = {'cm': None, 'valid_frac': 0.0, 'captured': getattr(frame, 'captured', None)}
+    depth = getattr(frame, 'depth_image', None)
+    scale = getattr(frame, 'depth_scale', None)
+    if depth is None or scale is None or not math.isfinite(scale) or scale <= 0:
+        return result
+    h, w = depth.shape[:2]
+    x0, x1, y0, y1 = roi
+    patch = depth[int(h*y0):int(h*y1):2, int(w*x0):int(w*x1):2]
+    if patch.size == 0:
+        return result
+    meters = patch.astype(np.float32) * scale
+    valid = meters[(patch > 0) & (meters <= CLOSEST_MAX_RANGE_M)]
+    result['valid_frac'] = float(valid.size) / patch.size
+    if result['valid_frac'] < CLOSEST_MIN_VALID_FRAC:
+        return result
+    result['cm'] = float(np.percentile(valid, CLOSEST_PERCENTILE)) * 100.0
+    return result
+
+
+def draw_closest(frame, roi=CLOSEST_ROI, measurement=None):
+    import cv2
+    h, w = frame.shape[:2]
+    x0, x1, y0, y1 = roi
+    p1, p2 = (int(w*x0), int(h*y0)), (int(w*x1), int(h*y1))
+    cv2.rectangle(frame, p1, p2, (255, 0, 255), 2)
+    if measurement is not None:
+        cm = measurement.get('cm')
+        text = (f"Closest: {cm:.0f} cm" if cm is not None else
+                f"Closest: no reading (valid {measurement['valid_frac']*100:.0f}%)")
+        cv2.putText(frame, text, (p1[0], max(15, p1[1]-6)), cv2.FONT_HERSHEY_SIMPLEX, .5, (0, 0, 0), 3)
+        cv2.putText(frame, text, (p1[0], max(15, p1[1]-6)), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 0, 255), 1)
+
+
 def draw_depth(frame, people):
     """Draw only metric measurements; no distance guessed from person size."""
     import cv2
@@ -125,23 +180,74 @@ def draw_depth(frame, people):
 
 
 class TargetDepthGate:
-    """Atomic fresh single-person depth snapshot; only gates forward movement."""
+    """Forward-motion gate.
+
+    Primary source: closest object in the forward depth corridor, fed every
+    camera frame from the capture thread via observe_frame(). It does not need
+    YOLO, a visible shin, or exactly one person. If no frame has ever been
+    observed (e.g. unit tests), it falls back to the single-person leg depth
+    given to update().
+    """
     def __init__(self):
         self.enabled = False
         self.lock = threading.Lock()
         self.sample = (None, None)
+        self.history = collections.deque(maxlen=8)   # (captured, cm, valid_frac)
+        self.last_good = (None, None)                # (cm, captured) of last real reading
+        self.frames_seen = 0
 
     def update(self, people):
         person = people[0] if len(people) == 1 and people[0].get('body_ok', True) else {}
         with self.lock:
             self.sample = (person.get('torso_depth_m'), person.get('depth_captured'))
 
+    def observe_frame(self, frame):
+        """Call from the capture thread for every frame (cheap: ~16k pixels)."""
+        if not self.enabled or getattr(frame, 'depth_image', None) is None:
+            return
+        m = closest_object(frame)
+        if m['captured'] is None:
+            return
+        with self.lock:
+            self.history.append((m['captured'], m['cm'], m['valid_frac']))
+            self.frames_seen += 1
+            if m['cm'] is not None:
+                self.last_good = (m['cm'], m['captured'])
+
+    def closest_cm(self, now=None):
+        """Latest closest-object reading in cm, or None. For display/logging."""
+        with self.lock:
+            return self.history[-1][1] if self.history else None
+
     def check(self, stop_cm, now=None):
+        """Return the closest distance in meters, or raise ValueError to stop."""
         if not self.enabled:
             return None
-        with self.lock:
-            depth, captured = self.sample
         now = time.monotonic() if now is None else now
+        with self.lock:
+            history = list(self.history)
+            seen = self.frames_seen
+            last_good = self.last_good
+            depth, captured = self.sample
+        if seen:
+            recent = [h for h in history[-CLOSEST_WINDOW:] if 0 <= now-h[0] <= CLOSEST_MAX_AGE_S]
+            if not recent:
+                raise ValueError('RealSense: depth frames stale; forward stopped')
+            readings = [h[1] for h in recent if h[1] is not None]
+            if readings and recent[-1][1] is not None:
+                nearest = min(readings)
+                if nearest <= stop_cm + STOP_MARGIN_CM:
+                    raise ValueError(f'RealSense: stop distance reached ({nearest:.0f} cm)')
+                return nearest / 100.0
+            # The newest frame has no valid pixels in the corridor. If something
+            # was close a moment ago, assume it is now inside the camera's
+            # minimum range; otherwise there is simply no usable depth.
+            good_cm, good_t = last_good
+            if (good_cm is not None and good_cm <= max(BLIND_ZONE_NEAR_CM, stop_cm + 40)
+                    and 0 <= now-good_t <= BLIND_ZONE_HOLD_S):
+                raise ValueError('RealSense: object vanished from depth while close (blind zone); stopped')
+            raise ValueError('RealSense: no usable depth in forward corridor; forward stopped')
+        # Fallback: single-person leg depth only.
         if (depth is None or captured is None or not math.isfinite(depth) or depth <= 0
                 or not 0 <= now-captured <= .8):
             raise ValueError('RealSense: leg depth missing/stale or multiple people; forward stopped')

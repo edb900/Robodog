@@ -29,3 +29,21 @@ Run integrated main:
 sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 60 --supervised --walk-speed 70 --turn-speed 65
 
 Validation: 16 hardware-free tests and syntax checks passed. Physical movement and camera preview require testing on the Pi.
+
+## Closest-object stop (30 cm) update
+
+Forward motion is now gated by the closest object in a forward depth corridor, not by the shin keypoints. YOLO still finds the legs/knees and drives alignment and turning, but a missed keypoint, a low-confidence frame or a second person in view no longer cancels the approach.
+
+- `closest_object()` in realsense_camera.py reads the aligned depth image inside `CLOSEST_ROI` (centre 50% of the width, 15-70% of the height, so the floor at the bottom of the image is ignored) and takes the 1st percentile of valid depth. A few flying pixels cannot trigger a stop.
+- `TargetDepthGate.observe_frame()` is fed by the capture thread on every frame. `check()` stops if any of the last 3 frames is at or below `--stop-cm`.
+- Depth older than 0.25 s, or a corridor with no usable depth, blocks forward motion.
+- If a close reading (under about 70 cm) is followed by no depth at all, it is treated as "object inside the camera's minimum range" and the robot stops.
+- `--stop-cm` accepts 30-150 with `--realsense` (default 30). Ultrasonic is still used only for turn clearance.
+
+Tune with the motor-free preview. It draws the corridor (magenta) and prints the closest reading:
+sudo "$(which python)" depth_sense_test.py --model yolo11n-pose.pt --imgsz 320
+
+Run:
+sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 30 --supervised
+
+Hardware to verify: the RealSense's minimum range (about 20-30 cm depending on the model and resolution) is at the same distance as the 30 cm target, the distance is measured from the camera, not the front of the body, and the gait takes a few more centimetres to stop. Check real stopping distance with a ruler and raise `--stop-cm` if it overshoots.

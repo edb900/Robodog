@@ -149,7 +149,7 @@ def heading_guided_forward(camera, bias, controller):
         if d is None:
             near_since = None
             return False
-        print(f'PERSON RANGE ({"RealSense" if controller.args.realsense else "ultrasonic"}): {d:.1f} cm', flush=True)
+        print(f'{"CLOSEST OBJECT (RealSense)" if controller.args.realsense else "PERSON RANGE (ultrasonic)"}: {d:.1f} cm', flush=True)
         if d <= nav.APPROACH_STOP_CM:
             return True
         now = time.monotonic()
@@ -861,7 +861,8 @@ class Controller:
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--model',default=str(ROOT/'yolov8n-pose_ncnn_model'))
-    parser.add_argument('--stop-cm',type=float,default=45)
+    parser.add_argument('--stop-cm',type=float,default=None,
+                        help='Stop when the closest object in the forward depth corridor is this close (cm). Default 30 with --realsense, 45 otherwise')
     parser.add_argument('--forward-offset-x',type=float,default=nav.CENTER_OFFSET_X,
                         help='Horizontal camera alignment offset as fraction of frame width')
     parser.add_argument('--align-error',type=float,default=ALIGN_ERROR,
@@ -892,7 +893,9 @@ def main():
         parser.error('--forward-offset-x must be between -.25 and .25')
     if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
         parser.error('--align-error must be between .12 and .30')
-    if not math.isfinite(args.stop_cm) or not 45<=args.stop_cm<=150: parser.error('Use 45–150 cm for this new integration')
+    if args.stop_cm is None: args.stop_cm = 30.0 if args.realsense else 45.0
+    low = 30 if args.realsense else 45
+    if not math.isfinite(args.stop_cm) or not low<=args.stop_cm<=150: parser.error(f'--stop-cm must be {low}-150 cm')
     if not callable(getattr(nav,'demo_forward',None)): parser.error('Install the working V6 demo approach file first')
     voice.ENABLE_RGB=False; voice.rgb_available=False
     nav.SUPERVISED_TURNS=True; nav.APPROACH_STOP_CM=args.stop_cm

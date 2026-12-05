@@ -5,7 +5,7 @@ import time
 import cv2
 import numpy as np
 from ultralytics import YOLO
-from realsense_camera import open_capture, leg_pose, leg_depth, draw_depth
+from realsense_camera import open_capture, leg_pose, leg_depth, draw_depth, closest_object, draw_closest
 
 
 def main():
@@ -45,6 +45,8 @@ def main():
                     for a,b in ((13,15),(14,16)):
                         if confidence[a] >= .5 and confidence[b] >= .5:
                             cv2.line(display,tuple(points[a].astype(int)),tuple(points[b].astype(int)),(0,255,255),2)
+            closest = closest_object(frame)
+            draw_closest(display, measurement=closest)
             draw_depth(display, people)
             h,w = display.shape[:2]
             cv2.drawMarker(display,(w//2,h//2),(255,255,255),cv2.MARKER_CROSS,20,1)
@@ -61,11 +63,14 @@ def main():
             scaled = np.clip(meters/args.max_depth*255,0,255).astype(np.uint8)
             depth_view = cv2.applyColorMap(scaled,cv2.COLORMAP_TURBO)
             depth_view[frame.depth_image == 0] = 0
+            draw_closest(depth_view, measurement=closest)
             draw_depth(depth_view,people)
             cv2.putText(depth_view,'Aligned depth | black = no depth',(10,25),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
             cv2.imshow('Leg distance test - color / depth',np.hstack((display,depth_view)))
             now = time.monotonic()
             if now-last_print >= 1:
+                c = closest['cm']
+                print('Closest object: ' + (f'{c:.0f} cm' if c is not None else f'no reading (valid {closest["valid_frac"]*100:.0f}%)'), flush=True)
                 if not people:
                     print('No person detected',flush=True)
                 for i,person in enumerate(people,1):

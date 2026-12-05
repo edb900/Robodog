@@ -372,6 +372,8 @@ class LatestCamera:
                         return
                     sequence += 1
                     self.latest = (sequence, captured, frame)
+                if USE_REALSENSE:
+                    target_depth_gate.observe_frame(frame)
         except Exception:
             with self.lock:
                 self.failed = True
