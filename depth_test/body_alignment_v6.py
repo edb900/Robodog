@@ -22,7 +22,7 @@ from pidog import Pidog
 
 ENABLE_HEAD_MOVEMENT = True
 
-CAMERA_DEVICE = "/dev/video0"
+CAMERA_DEVICE = "/dev/video6"
 
 MODEL_NAME = str(Path(__file__).resolve().parent / "yolov8n-pose_ncnn_model")
 TRACKER = "bytetrack.yaml"
@@ -45,8 +45,8 @@ CAMERA_HFOV = 0.0  # Optional calibrated horizontal FOV; 0 retains V5 yaw trigge
 # 2. CAMERA CALIBRATION
 # ==========================================
 
-CENTER_OFFSET_X = 0.16
-CENTER_OFFSET_Y = -0.24
+CENTER_OFFSET_X = 0.0
+CENTER_OFFSET_Y = 0.0
 
 # Smaller adaptive center region
 MIN_TOLERANCE = 0.04
@@ -661,7 +661,10 @@ class ClearanceMonitor:
 
     def poll(self):
         try:
-            distance = float(my_dog.read_distance())
+            if self is approach_clearance and target_depth_gate.enabled:
+                distance = target_depth_gate.check(0) * 100.0
+            else:
+                distance = float(my_dog.read_distance())
         except Exception:
             distance = float('nan')
         self.observe(distance, time.monotonic())

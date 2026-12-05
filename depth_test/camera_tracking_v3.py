@@ -14,7 +14,7 @@ from ultralytics import YOLO
 # 1. CAMERA CONFIGURATION
 # ==========================================
 
-CAMERA_DEVICE = "/dev/video0"
+CAMERA_DEVICE = "/dev/video6"
 
 MODEL_NAME = "yolov8n-pose.pt"
 
@@ -34,7 +34,7 @@ KEYPOINT_CONFIDENCE = 0.50
 # Available modes: HEAD or BODY
 TRACKING_MODE = "HEAD"
 
-CENTER_OFFSET = 0.16
+CENTER_OFFSET = 0.0
 
 # Adaptive center tolerance
 MIN_TOLERANCE = 0.08

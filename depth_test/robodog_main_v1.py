@@ -129,7 +129,12 @@ def heading_guided_forward(camera, bias, controller):
             raise nav.BodyAbort('Demo approach: camera unavailable')
         return now
 
-    def distance():
+    def distance(for_turn=False):
+        if controller.args.realsense and not for_turn:
+            try:
+                return nav.target_depth_gate.check(0) * 100.0
+            except ValueError:
+                return None
         try:
             d = float(dog.read_distance())
         except Exception:
@@ -144,7 +149,7 @@ def heading_guided_forward(camera, bias, controller):
         if d is None:
             near_since = None
             return False
-        print(f'DEMO RANGE: {d:.1f} cm', flush=True)
+        print(f'PERSON RANGE ({"RealSense" if controller.args.realsense else "ultrasonic"}): {d:.1f} cm', flush=True)
         if d <= nav.APPROACH_STOP_CM:
             return True
         now = time.monotonic()
@@ -226,8 +231,8 @@ def heading_guided_forward(camera, bias, controller):
                 clear_until = time.monotonic() + 8.0
                 while True:
                     check()
-                    d = distance()
-                    if observe(d):
+                    d = distance(for_turn=True)
+                    if d is not None and d <= nav.APPROACH_STOP_CM:
                         return stopping()
                     if window.add(d):
                         print(f'FILTERED TURN RANGE: {window.median:.1f} cm', flush=True)
@@ -242,8 +247,8 @@ def heading_guided_forward(camera, bias, controller):
                 if error is None:
                     raise nav.BodyAbort('Approach: person lost during clearance check')
                 direction = heading_decision(0, error, controller.args.align_error)
-                d = distance()
-                if observe(d):
+                d = distance(for_turn=True)
+                if d is not None and d <= nav.APPROACH_STOP_CM:
                     return stopping()
                 if not direction:
                     # Return through normal clearance checks before forward gait.
@@ -416,7 +421,8 @@ class Controller:
         last = -1
         while not self.shutdown.wait(.10 if self.args.realsense else .70):
             phase = ('IDLE' if not self.busy.is_set() else
-                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
+                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else
+                     'DEPTH' if self.args.realsense else None)
             if phase is None or self.fault:
                 continue
             item, failed = self.camera.get()
@@ -813,7 +819,8 @@ class Controller:
                     age = time.monotonic()-captured
                     phase_ok = ((phase == 'IDLE' and not self.busy.is_set()) or
                                 (phase == 'SEARCH' and self.busy.is_set() and self.status != 'APPROACHING') or
-                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING'))
+                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING') or
+                                (phase == 'DEPTH' and self.busy.is_set()))
                     if phase_ok and not self.fault and age <= .8:
                         frame = detected_frame.copy()
                         self.draw_detections(frame, people)

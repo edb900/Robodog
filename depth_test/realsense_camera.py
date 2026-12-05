@@ -64,7 +64,7 @@ class RealSenseCapture:
             self.pipeline.stop()
 
 
-def open_capture(device=0, realsense=False):
+def open_capture(device="/dev/video6", realsense=False):
     if realsense:
         return RealSenseCapture()
     import cv2
@@ -109,7 +109,7 @@ def draw_depth(frame, people):
     """Draw only metric measurements; no distance guessed from person size."""
     import cv2
     if people and not any(p.get('torso_center') is not None for p in people):
-        cv2.putText(frame, 'Torso Z: unavailable (shoulders/hips needed)',
+        cv2.putText(frame, 'Person depth: unavailable (shoulders/hips needed)',
                     (10, frame.shape[0]-40), cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),2)
     for person in people:
         center = person.get('torso_center')
@@ -117,7 +117,7 @@ def draw_depth(frame, people):
             continue
         x,y = (int(round(v)) for v in center)
         depth = person.get('torso_depth_m')
-        text = 'Torso Z: unavailable' if depth is None else f'Torso Z: {depth:.2f} m / {depth*100:.0f} cm'
+        text = 'Person depth: unavailable' if depth is None else f'Person depth: {depth:.2f} m / {depth*100:.0f} cm'
         cv2.drawMarker(frame, (x,y), (255,255,0), cv2.MARKER_CROSS, 16, 2)
         anchor = (max(5,min(x+10,frame.shape[1]-280)), max(20,min(y,frame.shape[0]-20)))
         cv2.putText(frame,text,anchor,cv2.FONT_HERSHEY_SIMPLEX,.5,(0,0,0),3)

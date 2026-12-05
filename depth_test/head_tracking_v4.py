@@ -20,7 +20,7 @@ from pidog import Pidog
 
 ENABLE_HEAD_MOVEMENT = True
 
-CAMERA_DEVICE = "/dev/video0"
+CAMERA_DEVICE = "/dev/video6"
 
 MODEL_NAME = "yolov8n-pose.pt"
 TRACKER = "bytetrack.yaml"
@@ -39,8 +39,8 @@ KEYPOINT_CONFIDENCE = 0.50
 # 2. CAMERA CALIBRATION
 # ==========================================
 
-CENTER_OFFSET_X = 0.16
-CENTER_OFFSET_Y = -0.24
+CENTER_OFFSET_X = 0.0
+CENTER_OFFSET_Y = 0.0
 
 # Smaller adaptive center region
 MIN_TOLERANCE = 0.04

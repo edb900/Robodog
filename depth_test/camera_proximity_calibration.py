@@ -16,7 +16,8 @@ PAIRS = {'knees': (13,14), 'ankles': (15,16), 'left_shin': (13,15), 'right_shin'
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--model', default=str(ROOT/'yolov8n-pose_ncnn_model'))
-    p.add_argument('--camera', type=int, default=0)
+    p.add_argument('--camera', type=lambda value: int(value) if value.isdecimal() else value,
+                   default='/dev/video6', help='Regular video path or index; ignored with --realsense')
     p.add_argument('--output', default='camera_proximity.csv')
     p.add_argument("--realsense", action="store_true")
     args = p.parse_args()
