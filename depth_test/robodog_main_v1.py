@@ -24,7 +24,9 @@ SEARCH_SECONDS = 120.0
 ALIGN_SECONDS = 45.0
 LEFT_PROBE_DEG = 45.0
 MAX_SEARCH_TRAVEL_DEG = 420.0
-SEARCH_OBSERVE_SECONDS = 1.5
+SEARCH_OBSERVE_SECONDS = 6.0
+STATIONARY_POSE_MAX_AGE = 2.5
+STATIONARY_OBSERVE_SECONDS = 6.0
 HEAD_SCAN = (0, 30, -30)
 ALIGN_ERROR = .25
 POSE_VOTES = 3
@@ -223,7 +225,7 @@ def heading_guided_forward(camera, bias, controller):
                     continue
                 # Pause preview inference while obtaining fresh stationary pose votes.
                 controller.status = 'VISUAL ALIGNMENT'
-                error = controller.observe(time.monotonic(), seconds=2.5)
+                error = controller.observe(time.monotonic(), seconds=STATIONARY_OBSERVE_SECONDS)
                 check()
                 d = distance()
                 if observe(d):
@@ -260,7 +262,7 @@ def heading_guided_forward(camera, bias, controller):
                     time.sleep(poll_s)
                 # Reverify the person after waiting; never turn on a stale pose.
                 controller.status = 'VISUAL ALIGNMENT'
-                error = controller.observe(time.monotonic(), seconds=2.5)
+                error = controller.observe(time.monotonic(), seconds=STATIONARY_OBSERVE_SECONDS)
                 check()
                 if error is None:
                     raise nav.BodyAbort('Approach: person lost during clearance check')
@@ -525,7 +527,7 @@ class Controller:
         nav.current_yaw, nav.current_pitch = yaw, 0.0
         return time.monotonic() + .15
 
-    def observe(self, after, seconds=2.5):
+    def observe(self, after, seconds=STATIONARY_OBSERVE_SECONDS):
         """Verify spatially consistent strong poses, not transient tracker IDs."""
         self.person_depth_cm = None
         end = time.monotonic() + seconds
@@ -540,22 +542,37 @@ class Controller:
                 continue
             self.last_frame = seq
             with self.inference_lock:
+                # Idle preview may have held the inference lock. Fetch again
+                # rather than running inference on a queued, aging image.
+                item, failed = self.camera.get()
+                if failed or item is None:
+                    raise nav.BodyAbort('Camera unavailable')
+                seq, captured, frame = item
+                if captured < after or time.monotonic()-captured > nav.MAX_FRAME_AGE:
+                    continue
+                self.last_frame = seq
                 people = self.detector.detect(frame)
             self.publish_preview(seq, captured, frame, people, 'SEARCH')
             self.check()
             attempts += 1
             if len(people) > 1:
                 raise nav.BodyAbort('Multiple people; recall ambiguous')
-            if time.monotonic()-captured > nav.MAX_FRAME_AGE or len(people) != 1 or not people[0]['body_ok']:
+            age = time.monotonic()-captured
+            if age > STATIONARY_POSE_MAX_AGE or len(people) != 1 or not people[0]['body_ok']:
                 votes, previous, previous_depth = 0, None, None
                 if people:
-                    print(f"POSE HOLD: {people[0]['source']} strong={people[0]['body_ok']}", flush=True)
+                    print(f"POSE HOLD: {people[0]['source']} strong={people[0]['body_ok']} age={age:.2f}s limit={STATIONARY_POSE_MAX_AGE:.2f}s", flush=True)
                 continue
             person = people[0]
+            depth = person.get('torso_depth_m')
+            if self.args.realsense and (depth is None or not math.isfinite(depth) or depth <= 0):
+                votes, previous, previous_depth = 0, None, None
+                print('POSE HOLD: missing valid leg depth', flush=True)
+                continue
             x = float(person['position'][0]); width = frame.shape[1]
             error = (x-width*(.5+self.args.forward_offset_x))/(width/2)
             strong += 1
-            depth = person.get('torso_depth_m')
+            print(f'POSE ACCEPTED: age={age:.2f}s', flush=True)
             consistent_depth = (not self.args.realsense or
                                 (depth is not None and previous_depth is not None and abs(depth-previous_depth) <= .25))
             votes = votes+1 if previous is not None and abs(error-previous) <= .25 and consistent_depth else 1
@@ -708,7 +725,7 @@ class Controller:
                 relative_heading += rotation
                 travel += abs(rotation)
                 print(f'SEARCH HEADING: {relative_heading:+.1f} deg; travel {travel:.1f} deg', flush=True)
-            candidate = self.observe(self.head(0), seconds=SEARCH_OBSERVE_SECONDS if searching else 2.5)
+            candidate = self.observe(self.head(0), seconds=SEARCH_OBSERVE_SECONDS if searching else STATIONARY_OBSERVE_SECONDS)
             # At the left probe boundary, inspect both sides before reversing.
             # On the right sweep, use head scans less often to save time.
             if candidate is None and (not searching or
