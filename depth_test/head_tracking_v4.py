@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from realsense_camera import open_capture, torso_depth, draw_depth, TargetDepthGate
+from realsense_camera import open_capture, leg_depth as torso_depth, draw_depth, TargetDepthGate, leg_pose
 USE_REALSENSE = False
 target_depth_gate = TargetDepthGate()
 
@@ -470,10 +470,7 @@ def detect_people(model, frame):
                 and index < len(confidence)
             ):
                 person_confidence = confidence[index]
-            position, source = get_head_position(
-                person_points,
-                person_confidence
-            )
+            position, source, _, _ = leg_pose(person_points, person_confidence, (x1, y1, x2, y2))
             people.append({
                 **torso_depth(frame, person_points, person_confidence),
                 "id": track_id,

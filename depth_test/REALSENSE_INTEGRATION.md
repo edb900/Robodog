@@ -1,34 +1,17 @@
-# RealSense person distance update
+# Leg-based RealSense following
 
-Merge this archive into the existing Robodog repository; it contains updated newtest files, not model weights or the full repository.
+Merge these updated files into the folder containing robodog_main_v1.py. Retain voice_commands_v7.py, the English Vosk model folder, and your YOLO pose model.
 
-With --realsense, camera_tracking_v3.py shows Person depth in meters and centimeters. robodog_main_v1.py and body_alignment_v6.py use aligned torso depth for forward approach distance, instead of ultrasonic range. Without --realsense, the original ultrasonic approach remains.
+Preview and main tracking now use knees, ankles, or shins. No facial or shoulder target fallback. The original leg plausibility checks in body_alignment_v6 remain: body movement requires a knee/ankle pair plus a plausible shin and at least three valid lower-leg landmarks. Weaker leg evidence may aim the robot head but cannot authorize approach. This change tracks the person's legs; it does not disable the robot's head servos or head-search behavior.
 
-Distance is forward camera Z, measured by the median valid depth in a 7x7 patch at the center of the detected shoulders and hips. It is not a ground-plane or Euclidean range. Both shoulders and hips must be confidently visible. No valid torso, ambiguous people, or depth older than 0.8 seconds blocks forward approach; there is no ultrasonic fallback for person distance. Multiple people may have individual preview labels, but autonomous approach requires exactly one valid person.
+RealSense samples a 5x5 patch at each confident visible shin midpoint. The nearer valid shin median is used for person depth, avoiding the gap between legs. Zero/sparse depth is rejected. Leg depth is camera-forward Z, not ground-plane range. The internal torso_center/torso_depth_m keys are retained for compatibility but now carry leg measurements in active programs. The calibration CSV column is realsense_leg_depth_m.
 
-Ultrasonic turn-clearance checks remain separate. This does not implement depth-based obstacle avoidance. Existing supervised standing/rotation behavior remains. The camera must move with the head for the existing head-search logic to work.
+The centered defaults and /dev/video6 regular camera default remain. --realsense uses SDK aligned depth/color. Missing or stale depth blocks forward motion; ultrasonic turn checks remain. No fallback to ultrasonic for person distance.
 
-Activate the environment containing the working pyrealsense2-extended installation, then:
+Preview:
+sudo "$(which python)" camera_tracking_v3.py --realsense --model yolo11n-pose.pt --imgsz 320
 
-```bash
-cd ~/Robodog/pidog/newtest
-python camera_tracking_v3.py --realsense --model yolo11n-pose.pt --imgsz 320
-```
+Main (close preview first):
+sudo "$(which python)" robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 60 --supervised
 
-Close preview before starting the robot program:
-
-```bash
-python robodog_main_v1.py --realsense --model yolo11n-pose.pt --stop-cm 60 --supervised
-```
-
-The existing local pose model can be used instead. G/voice recall starts the approach; Space stops, R rearms, Q quits. Keep a single stationary person and clear turning space for supervised testing. Low camera placement that crops shoulders/hips will prevent approach. Slow inference may trigger the freshness stop; do not relax it to hide a performance issue.
-
-Validation: 11 hardware-free tests cover aligned samples, invalid depth, source selection, original camera behavior, and stopping on depth loss. Python compilation passed. No physical robot or camera test was possible here.
-
-Run tests from newtest: python -m unittest discover -s tests -v
-
-Centering update: camera_tracking_v3, head_tracking_v4, and body_alignment_v6 now default to zero camera-center offsets. robodog_main_v1 inherits zero horizontal offset from body_alignment_v6. At 640x480 the reference is (320,240). Existing manual offset controls and --forward-offset-x remain available; omit custom offsets for the true feed center.
-
-Regular video now defaults to /dev/video6 in preview, head tracking, body alignment, integrated main (through body alignment), calibration, and the capture helper. Calibration --camera accepts a device path or numeric index.
-
-With --realsense, the SDK opens both color (bgr8) and metric depth (z16) and aligns depth to color; it does not open Linux video nodes individually. The /dev/video4 screenshot appears to show infrared illumination, not metric depth. The /dev/video2 screenshot alone cannot confirm its stream format. Close other camera viewers before running the program.
+Camera must move with the head for the existing search to work. Hardware testing is still required. Software tests use synthetic frames and mocked hardware.

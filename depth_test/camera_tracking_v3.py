@@ -2,7 +2,7 @@
 #!/usr/bin/env python3
 
 import argparse
-from realsense_camera import open_capture, torso_depth, draw_depth
+from realsense_camera import open_capture, leg_depth as torso_depth, draw_depth, leg_pose
 import cv2 as cv
 import numpy as np
 import time
@@ -31,8 +31,8 @@ KEYPOINT_CONFIDENCE = 0.50
 # 2. TRACKING CONFIGURATION
 # ==========================================
 
-# Available modes: HEAD or BODY
-TRACKING_MODE = "HEAD"
+# Leg tracking only
+TRACKING_MODE = "LEGS"
 
 CENTER_OFFSET = 0.0
 
@@ -241,39 +241,8 @@ def get_body_position(points, confidence, box):
 # ==========================================
 
 def get_tracking_position(person):
-
-    points = person["points"]
-    confidence = person["keypoint_confidence"]
-
-    box = person["box"]
-
-    if TRACKING_MODE == "HEAD":
-
-        position, source = get_head_position(
-            points,
-            confidence
-        )
-
-        if position is not None:
-
-            return position, source
-
-        # Fall back to body tracking if
-        # the facial keypoints are unavailable.
-
-        position, source = get_body_position(
-            points,
-            confidence,
-            box
-        )
-
-        return position, "FALLBACK: " + source
-
-    return get_body_position(
-        points,
-        confidence,
-        box
-    )
+    position, source, _, _ = leg_pose(person['points'], person['keypoint_confidence'], person['box'])
+    return position, source
 
 
 # ==========================================
@@ -509,9 +478,9 @@ def main():
 
     print("\nKeyboard controls:")
 
-    print("H - Head tracking")
+    print("H - Leg tracking")
 
-    print("B - Body tracking")
+    print("B - Leg tracking")
 
     print("A - Shift center left")
 
@@ -767,7 +736,7 @@ def main():
             # PROCESS TARGET POSITION
             # ==================================
 
-            if target is not None:
+            if target is not None and get_tracking_position(target)[0] is not None:
 
                 raw_position, source = (
 
@@ -1347,19 +1316,19 @@ def main():
 
             elif key == ord("h"):
 
-                TRACKING_MODE = "HEAD"
+                TRACKING_MODE = "LEGS"
 
                 reset_tracking = True
 
-                print("HEAD tracking enabled.")
+                print("LEG tracking enabled.")
 
             elif key == ord("b"):
 
-                TRACKING_MODE = "BODY"
+                TRACKING_MODE = "LEGS"
 
                 reset_tracking = True
 
-                print("BODY tracking enabled.")
+                print("LEG tracking enabled.")
 
             elif key == ord("a"):
 

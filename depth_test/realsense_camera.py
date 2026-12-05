@@ -109,7 +109,7 @@ def draw_depth(frame, people):
     """Draw only metric measurements; no distance guessed from person size."""
     import cv2
     if people and not any(p.get('torso_center') is not None for p in people):
-        cv2.putText(frame, 'Person depth: unavailable (shoulders/hips needed)',
+        cv2.putText(frame, 'Leg depth: unavailable (visible shin needed)',
                     (10, frame.shape[0]-40), cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),2)
     for person in people:
         center = person.get('torso_center')
@@ -117,7 +117,7 @@ def draw_depth(frame, people):
             continue
         x,y = (int(round(v)) for v in center)
         depth = person.get('torso_depth_m')
-        text = 'Person depth: unavailable' if depth is None else f'Person depth: {depth:.2f} m / {depth*100:.0f} cm'
+        text = 'Leg depth: unavailable' if depth is None else f'Leg depth: {depth:.2f} m / {depth*100:.0f} cm'
         cv2.drawMarker(frame, (x,y), (255,255,0), cv2.MARKER_CROSS, 16, 2)
         anchor = (max(5,min(x+10,frame.shape[1]-280)), max(20,min(y,frame.shape[0]-20)))
         cv2.putText(frame,text,anchor,cv2.FONT_HERSHEY_SIMPLEX,.5,(0,0,0),3)
@@ -144,7 +144,87 @@ class TargetDepthGate:
         now = time.monotonic() if now is None else now
         if (depth is None or captured is None or not math.isfinite(depth) or depth <= 0
                 or not 0 <= now-captured <= .8):
-            raise ValueError('RealSense: torso depth missing/stale or multiple people; forward stopped')
+            raise ValueError('RealSense: leg depth missing/stale or multiple people; forward stopped')
         if depth*100 <= stop_cm:
-            raise ValueError(f'RealSense: torso stop distance reached ({depth*100:.0f} cm)')
+            raise ValueError(f'RealSense: leg stop distance reached ({depth*100:.0f} cm)')
         return depth
+
+
+def leg_pose(points, confidence, box):
+    """Conservative pose plausibility filter, not proof of identity or liveness."""
+    x1, y1, x2, y2 = box
+    w, h = max(1, x2-x1), max(1, y2-y1)
+    def ok(i):
+        if (points is None or confidence is None or i >= len(points) or i >= len(confidence)
+                or not np.isfinite(points[i]).all() or not np.isfinite(confidence[i])
+                or confidence[i] < .5 or np.any(np.asarray(points[i]) <= 0)):
+            return False
+        x, y = points[i]
+        return x1-.05*w <= x <= x2+.05*w and y1-.05*h <= y <= y2+.05*h
+    def pair(a,b):
+        if not (ok(a) and ok(b)):
+            return False
+        delta = np.linalg.norm(points[a]-points[b])
+        return .025*w <= delta <= 1.1*max(w,h)
+    count = sum(ok(i) for i in range(17))
+    knees, ankles = pair(13,14), pair(15,16)
+    def shin(k, a):
+        if not (ok(k) and ok(a)):
+            return False
+        dx, dy = points[a] - points[k]
+        return .08*h <= dy <= .98*h and abs(dx) <= max(.65*w, dy)
+    left, right = shin(13,15), shin(14,16)
+    lower_ok = (knees or ankles) and (left or right) and sum(ok(i) for i in (13,14,15,16)) >= 3
+    if lower_ok:
+        a,b = (13,14) if knees else (15,16)
+        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", True, count
+    # An isolated pair or a single plausible shin can guide the head,
+    # but cannot authorize a body turn or forward gait.
+    if knees or ankles:
+        a,b = (13,14) if knees else (15,16)
+        return (points[a]+points[b])/2, "KNEES" if knees else "ANKLES", False, count
+    if left or right:
+        k,a = (13,15) if left else (14,16)
+        return (points[k]+points[a])/2, "SHIN", False, count
+    return None, "UNVERIFIED", False, count
+
+
+def leg_depth(frame, points, confidence, threshold=.5):
+    """Sample each visible shin, never the background between two legs.
+
+    Legacy torso_* keys are retained for compatibility with the controller.
+    """
+    result = {'torso_center': None, 'torso_depth_m': None,
+              'depth_captured': getattr(frame, 'captured', None)}
+    h, w = frame.shape[:2]
+    if points is None or confidence is None:
+        return result
+    depth = getattr(frame, 'depth_image', None)
+    scale = getattr(frame, 'depth_scale', None)
+    samples = []
+    for knee, ankle in ((13, 15), (14, 16)):
+        if max(knee, ankle) >= min(len(points), len(confidence)):
+            continue
+        pair = np.asarray(points)[[knee, ankle], :2]
+        scores = np.asarray(confidence)[[knee, ankle]]
+        if (not np.isfinite(pair).all() or not np.isfinite(scores).all()
+                or np.any(scores < threshold) or np.any(pair <= 0)
+                or np.any(pair[:, 0] >= w) or np.any(pair[:, 1] >= h)):
+            continue
+        dx, dy = pair[1] - pair[0]
+        if dy < 4 or abs(dx) > max(4, dy):
+            continue
+        center = pair.mean(axis=0)
+        if result['torso_center'] is None:
+            result['torso_center'] = tuple(map(float, center))
+        if (depth is None or depth.shape != (h, w) or scale is None
+                or not math.isfinite(scale) or scale <= 0):
+            continue
+        x, y = map(lambda v: int(round(v)), center)
+        patch = depth[max(0,y-2):min(h,y+3), max(0,x-2):min(w,x+3)]
+        valid = patch[np.isfinite(patch) & (patch > 0)]
+        if valid.size >= max(1, math.ceil(patch.size/2)):
+            samples.append((float(np.median(valid))*scale, tuple(map(float,center))))
+    if samples:
+        result['torso_depth_m'], result['torso_center'] = min(samples, key=lambda s:s[0])
+    return result
