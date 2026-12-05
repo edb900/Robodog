@@ -149,7 +149,7 @@ def heading_guided_forward(camera, bias, controller):
         if d is None:
             near_since = None
             return False
-        print(f'{"CLOSEST OBJECT (RealSense)" if controller.args.realsense else "DEMO RANGE"}: {d:.1f} cm', flush=True)
+        print(f'{"CLOSEST OBJECT (RealSense)" if controller.args.realsense else "PERSON RANGE (ultrasonic)"}: {d:.1f} cm', flush=True)
         if d <= nav.APPROACH_STOP_CM:
             return True
         now = time.monotonic()
@@ -268,23 +268,18 @@ def heading_guided_forward(camera, bias, controller):
             try:
                 nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
             except ValueError as exc:
-                if 'stop distance reached' in str(exc):
-                    return stopping()
                 raise nav.BodyAbort(str(exc)) from exc
             print(f'FORWARD GAIT START {cycle + 1}/{nav.DEMO_MAX_CYCLES} - SPACE STOPS', flush=True)
             controller.status = 'APPROACHING'
             estimate.begin()
             gait_start = time.monotonic()
-            dog.do_action('forward', step_count=1, speed=nav.BODY_TURN_SPEED, pitch_comp=0)
+            dog.do_action('forward', step_count=1, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
             interrupted = False
             while True:
                 now = check()
                 try:
                     nav.target_depth_gate.check(nav.APPROACH_STOP_CM)
                 except ValueError as exc:
-                    if 'stop distance reached' in str(exc):
-                        dog.body_stop()
-                        return stopping()
                     raise nav.BodyAbort(str(exc)) from exc
                 d = distance()
                 if observe(d):
@@ -422,11 +417,12 @@ class Controller:
             self.preview = (seq, captured, frame, people, phase)
 
     def preview_loop(self):
-        """Display-only detection while idle, optionally during straight approach."""
+        """Detection overlay; RealSense walking also refreshes the torso depth gate."""
         last = -1
-        while not self.shutdown.wait(.70):
+        while not self.shutdown.wait(.10 if self.args.realsense else .70):
             phase = ('IDLE' if not self.busy.is_set() else
-                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else None)
+                     'WALK' if self.args.walk_preview and self.status == 'APPROACHING' else
+                     'DEPTH' if self.args.realsense else None)
             if phase is None or self.fault:
                 continue
             item, failed = self.camera.get()
@@ -823,7 +819,8 @@ class Controller:
                     age = time.monotonic()-captured
                     phase_ok = ((phase == 'IDLE' and not self.busy.is_set()) or
                                 (phase == 'SEARCH' and self.busy.is_set() and self.status != 'APPROACHING') or
-                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING'))
+                                (phase == 'WALK' and self.busy.is_set() and self.status == 'APPROACHING') or
+                                (phase == 'DEPTH' and self.busy.is_set()))
                     if phase_ok and not self.fault and age <= .8:
                         frame = detected_frame.copy()
                         self.draw_detections(frame, people)
@@ -874,9 +871,24 @@ def main():
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=True, help='Show skeleton during walking; --no-walk-preview reduces CPU use')
     parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
-    parser.add_argument('--realsense',action='store_true',help='Use RealSense aligned color/depth; closest-object depth gates forward motion')
     parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
+    parser.add_argument('--realsense',action='store_true',help='Use aligned RealSense leg depth')
+    parser.add_argument('--walk-speed', type=int, default=None,
+                        help='Forward gait speed 30-98; RealSense default 70, regular default 98')
+    parser.add_argument('--turn-speed', type=int, default=None,
+                        help='Turn gait speed 30-98; RealSense default 65, regular default 98')
     args=parser.parse_args()
+    args.walk_speed = args.walk_speed if args.walk_speed is not None else (70 if args.realsense else 98)
+    args.turn_speed = args.turn_speed if args.turn_speed is not None else (65 if args.realsense else 98)
+    if not 30 <= args.walk_speed <= 98 or not 30 <= args.turn_speed <= 98:
+        parser.error('Gait speeds must be between 30 and 98')
+    nav.BODY_WALK_SPEED = args.walk_speed
+    nav.BODY_TURN_SPEED = args.turn_speed
+    print(f'Gait speeds: forward {args.walk_speed}, turn {args.turn_speed}', flush=True)
+    if args.realsense and (args.legacy_straight or not args.walk_preview):
+        parser.error('--realsense requires visual approach and walking inference; omit --legacy-straight/--no-walk-preview')
+    nav.USE_REALSENSE=args.realsense
+    nav.target_depth_gate.enabled=args.realsense
     if not math.isfinite(args.forward_offset_x) or not -.25 <= args.forward_offset_x <= .25:
         parser.error('--forward-offset-x must be between -.25 and .25')
     if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
@@ -884,9 +896,6 @@ def main():
     if args.stop_cm is None: args.stop_cm = 30.0 if args.realsense else 45.0
     low = 30 if args.realsense else 45
     if not math.isfinite(args.stop_cm) or not low<=args.stop_cm<=150: parser.error(f'--stop-cm must be {low}-150 cm')
-    if args.realsense and args.legacy_straight: parser.error('--realsense requires visual approach; omit --legacy-straight')
-    nav.USE_REALSENSE=args.realsense
-    nav.target_depth_gate.enabled=args.realsense
     if not callable(getattr(nav,'demo_forward',None)): parser.error('Install the working V6 demo approach file first')
     voice.ENABLE_RGB=False; voice.rgb_available=False
     nav.SUPERVISED_TURNS=True; nav.APPROACH_STOP_CM=args.stop_cm
