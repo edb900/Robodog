@@ -69,6 +69,7 @@ class DepthTests(unittest.TestCase):
         gate=rs.TargetDepthGate(); gate.enabled=True
         env=dict(torso_depth=rs.torso_depth,USE_REALSENSE=True,target_depth_gate=gate,
                  TRACKER='bytetrack.yaml',MIN_CONFIDENCE=.5,IMAGE_SIZE=320,
+                 leg_pose=lambda *a:(np.array([150,200]),'TORSO',True,4),
                  validated_pose=lambda *a:(np.array([150,200]),'TORSO',True,4))
         exec(compile(ast.Module(body=[function],type_ignores=[]),str(source),'exec'),env)
         class Tensor:
@@ -107,7 +108,7 @@ class DepthTests(unittest.TestCase):
                  approach_clearance=types.SimpleNamespace(poll=lambda:True,status='clear'),
                  APPROACH_STOP_CM=60,current_yaw=0,current_pitch=0,
                  BodyAbort=Abort,ClearanceHold=Hold,body_cancel=threading.Event(),
-                 BODY_TURN_SPEED=35,BODY_TURN_TIMEOUT=4)
+                 BODY_TURN_SPEED=35,BODY_WALK_SPEED=35,BODY_TURN_TIMEOUT=4)
         exec(compile(ast.Module(body=[function],type_ignores=[]),str(source),'exec'),env)
         camera=types.SimpleNamespace(get=lambda:((1,time.monotonic(),None),False))
         with self.assertRaises(Hold): env['forward_cycle'](camera)

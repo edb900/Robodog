@@ -437,6 +437,10 @@ class Controller:
         self.status = 'LISTENING'
         self.worker = None
         self.fault = False
+        self.last_fault = None
+        self.command_epoch = 0
+        self.recovery_pending = False
+        self.recovery_deadline = 0.0
         self.intentional_stop = False
         self.commands = queue.Queue(maxsize=1)
         self.shutdown = threading.Event()
@@ -785,6 +789,7 @@ class Controller:
             self.dog.body_stop()
 
     def run_command(self, command):
+        cleanup_ok = True
         self.deadline = float('inf')
         self.status = command
         try:
@@ -815,27 +820,83 @@ class Controller:
                 if not (isinstance(exc, nav.BodyAbort) and str(exc) == 'Operator stop' and self.intentional_stop):
                     self.intentional_stop = False
                 self.fault = True
+                self.last_fault = str(exc)
             print('TASK STOPPED:', exc, flush=True)
             voice.current_posture = 'unknown'
         finally:
             try:
                 self.dog.body_stop()
-                if nav.body_cancel.is_set():
+                if self.fault or nav.body_cancel.is_set():
                     self.dog.head_stop()
             except Exception as exc:
+                cleanup_ok = False
                 with self.lock:
                     self.fault = True
                     self.intentional_stop = False
+                    self.last_fault = 'Motor cleanup failed: ' + str(exc)
                 print('Motor cleanup fault:', exc, flush=True)
             with self.lock:
                 if nav.body_cancel.is_set():
                     self.fault = True
-                self.status = ('STOPPED - say Resume' if self.intentional_stop else 'FAULT - inspect, R to rearm') if self.fault else 'LISTENING'
+                if self.fault:
+                    # Discard queued and in-flight speech from the failed task.
+                    self.command_epoch += 1
+                    while not self.commands.empty():
+                        self.commands.get_nowait()
+                self.recovery_pending = bool(
+                    self.args.unsupervised and self.fault and cleanup_ok
+                    and not self.intentional_stop and not nav.body_cancel.is_set()
+                    and not self.shutdown.is_set())
+                self.recovery_deadline = time.monotonic() + 3.0
+                self.status = ('STOPPED - say Resume' if self.intentional_stop else
+                               'FAULT - inspect, R to rearm') if self.fault else 'LISTENING'
+                if self.recovery_pending:
+                    self.status = 'STOPPING - waiting for servos'
                 self.busy.clear()
+            self.try_auto_recover()
             print(self.status, flush=True)
+
+    def try_auto_recover(self):
+        """Return to command listening only; never restart a gait or stand up."""
+        with self.lock:
+            if (not self.recovery_pending or self.busy.is_set()
+                    or self.shutdown.is_set()):
+                return
+            if self.intentional_stop or nav.body_cancel.is_set():
+                self.recovery_pending = False
+                return
+            try:
+                stationary = self.dog.is_legs_done() and self.dog.is_head_done()
+            except Exception as exc:
+                self.recovery_pending = False
+                self.status = 'FAULT - servo status unavailable; R to rearm'
+                print('Auto-listen blocked:', exc, flush=True)
+                return
+            if not stationary:
+                if time.monotonic() >= self.recovery_deadline:
+                    self.recovery_pending = False
+                    self.status = 'FAULT - servos did not stop; R to rearm'
+                    print(self.status, flush=True)
+                return
+            while not self.commands.empty():
+                self.commands.get_nowait()
+            self.recovery_pending = False
+            self.fault = False
+            self.intentional_stop = False
+            self.deadline = float('inf')
+            self.status = 'LISTENING'
+            # A new command must acquire fresh visual/range evidence.
+            self.person_depth_cm = None
+            self.last_frame = -1
+            with self.preview_lock:
+                self.preview = None
+            print('UNSUPERVISED: stopped after fault; LISTENING for a new command. '
+                  'Last fault: ' + str(self.last_fault), flush=True)
 
     def stop(self, intentional=False):
         with self.lock:
+            self.recovery_pending = False
+            self.command_epoch += 1
             # A later voice stop must never downgrade an existing hardware fault.
             self.intentional_stop = intentional and (not self.fault or self.intentional_stop)
             nav.body_cancel.set()
@@ -875,7 +936,7 @@ class Controller:
             self.status = 'LISTENING'
         print('VOICE RESUME: rearmed; waiting for a new command.', flush=True)
 
-    def dispatch(self, command):
+    def dispatch(self, command, expected_epoch=None):
         if command in ('STOP','STAY'):
             self.stop(intentional=True)
             return
@@ -883,6 +944,9 @@ class Controller:
             self.resume()
             return
         with self.lock:
+            if expected_epoch is not None and expected_epoch != self.command_epoch:
+                print('Discarded speech spanning a stop/fault; please repeat the new command.', flush=True)
+                return
             if self.fault:
                 print('Command ignored: say Resume.' if self.intentional_stop else 'Command ignored: safety fault; inspect and press R.', flush=True)
                 return
@@ -895,9 +959,11 @@ class Controller:
         # Reuse V7 audio stream, resampling, grammar and confidence checks.
         while not self.shutdown.is_set():
             try:
+                with self.lock:
+                    epoch = self.command_epoch
                 command = voice.listen_for_command(recognizer)
                 if command is not None and not self.shutdown.is_set():
-                    self.dispatch(command)
+                    self.dispatch(command, expected_epoch=epoch)
             except Exception as exc:
                 print('VOICE ERROR:', exc, flush=True)
                 self.stop()
@@ -907,6 +973,7 @@ class Controller:
         self.preview_thread = threading.Thread(target=self.preview_loop, daemon=True)
         self.preview_thread.start()
         while not self.shutdown.is_set():
+            self.try_auto_recover()
             item, failed = self.camera.get()
             if failed: raise RuntimeError('Camera failed')
             if item is not None:
@@ -946,6 +1013,8 @@ class Controller:
             if key==32: self.stop()
             if key==ord('r') and not self.busy.is_set():
                 with self.lock:
+                    self.recovery_pending=False
+                    self.command_epoch += 1
                     self.fault=False
                     self.intentional_stop=False
                     nav.body_cancel.clear()
@@ -978,7 +1047,10 @@ def main():
                         help='Use original V6 range-only approach without heading correction')
     parser.add_argument('--walk-preview', action=argparse.BooleanOptionalAction, default=None, help='Show skeleton during walking (default: off with --realsense, on otherwise); inference while walking costs CPU')
     parser.add_argument('--clap-assist', action=argparse.BooleanOptionalAction, default=True, help='Use two consistent sound-direction events when camera search fails')
-    parser.add_argument('--supervised',action='store_true',required=True,help='Confirm clear all-around turning space and stationary single person')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--supervised', action='store_true', help='Require manual rearm after a fault')
+    mode.add_argument('--unsupervised', action='store_true',
+                      help='After a command fault, stop and return to listening once servos are idle; never retry automatically')
     parser.add_argument('--realsense',action=argparse.BooleanOptionalAction,default=True,help='Use aligned RealSense leg depth (default)')
     parser.add_argument('--allow-backward',action='store_true',help='Allow supervised one-cycle reverse motion; no rear sensor')
     parser.add_argument('--imgsz',type=int,default=416,choices=[320,416,640])
@@ -1038,8 +1110,12 @@ def main():
         voice.ears = next((v for v in vars(dog).values() if isinstance(v, voice.SoundDirection)), None)
         print(f"Clap assist: {'ON' if args.clap_assist and voice.ears is not None else 'OFF / unavailable'}", flush=True)
         dog.body_stop()
-        print('Supervised demo: clear ALL sides; person remains stationary. Range does not identify a person.')
-        input('Inspect stance and area, then press Enter: ')
+        if args.unsupervised:
+            print('Unsupervised command recovery: faults stop motion, then wait for a NEW command. '
+                  'Depth covers forward space only; turning/rear clearance is not guaranteed.', flush=True)
+        else:
+            print('Supervised demo: clear ALL sides; person remains stationary. Range does not identify a person.')
+            input('Inspect stance and area, then press Enter: ')
         ctl=Controller(args,model,camera,dog)
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
