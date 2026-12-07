@@ -27,6 +27,9 @@ MAX_SEARCH_TRAVEL_DEG = 420.0
 SEARCH_OBSERVE_SECONDS = 6.0
 STATIONARY_POSE_MAX_AGE = 2.5
 STATIONARY_OBSERVE_SECONDS = 6.0
+EMPTY_FRAMES_GIVE_UP = 4        # end a pose check early after this many consecutive frames with nobody in view
+VISION_REUSE_SECONDS = 1.5      # a verified pose this fresh is reused instead of re-checking before a correction turn
+MANUAL_FORWARD_STEPS = 3        # gait steps per 'move forward' (was 1)
 HEAD_SCAN = (0, 30, -30)
 ALIGN_ERROR = .25
 POSE_VOTES = 3
@@ -226,6 +229,7 @@ def heading_guided_forward(camera, bias, controller):
                 # Pause preview inference while obtaining fresh stationary pose votes.
                 controller.status = 'VISUAL ALIGNMENT'
                 error = controller.observe(time.monotonic(), seconds=STATIONARY_OBSERVE_SECONDS)
+                vision_at = time.monotonic()
                 check()
                 d = distance()
                 if observe(d):
@@ -261,8 +265,10 @@ def heading_guided_forward(camera, bias, controller):
                         raise nav.BodyAbort('Approach: insufficient stationary turn clearance; no turn')
                     time.sleep(poll_s)
                 # Reverify the person after waiting; never turn on a stale pose.
-                controller.status = 'VISUAL ALIGNMENT'
-                error = controller.observe(time.monotonic(), seconds=STATIONARY_OBSERVE_SECONDS)
+                # A pose verified moments ago is still fresh: reuse it.
+                if time.monotonic() - vision_at > VISION_REUSE_SECONDS:
+                    controller.status = 'VISUAL ALIGNMENT'
+                    error = controller.observe(time.monotonic(), seconds=STATIONARY_OBSERVE_SECONDS)
                 check()
                 if error is None:
                     raise nav.BodyAbort('Approach: person lost during clearance check')
@@ -521,6 +527,8 @@ class Controller:
 
     def head(self, yaw):
         self.check()
+        if abs(nav.current_yaw - yaw) < .5 and self.dog.is_head_done():
+            return time.monotonic() + .15      # already there: skip the move command
         self.dog.head_move([[yaw, 0, 0]], immediately=True, speed=nav.HEAD_SPEED)
         end = time.monotonic() + 5
         while not self.dog.is_head_done():
@@ -536,7 +544,7 @@ class Controller:
         self.person_depth_cm = None
         end = time.monotonic() + seconds
         votes, previous, previous_depth = 0, None, None
-        attempts = strong = 0
+        attempts = strong = empty = 0
         while time.monotonic() < end:
             self.check()
             item, _ = self.camera.get()
@@ -559,6 +567,15 @@ class Controller:
             self.publish_preview(seq, captured, frame, people, 'SEARCH')
             self.check()
             attempts += 1
+            if not people:
+                # Nobody in view: stop waiting after a few empty frames instead of
+                # burning the whole observation window.
+                empty += 1
+                votes, previous, previous_depth = 0, None, None
+                if empty >= EMPTY_FRAMES_GIVE_UP:
+                    break
+                continue
+            empty = 0
             if len(people) > 1:
                 raise nav.BodyAbort('Multiple people; recall ambiguous')
             age = time.monotonic()-captured
@@ -648,6 +665,13 @@ class Controller:
         print('CLAP: no confirmed pair; using camera search', flush=True)
         return None
 
+    def head_sweep(self):
+        """Turn the head left and right for show. No detection, no decisions."""
+        self.status = 'HEAD SEARCH'
+        for yaw in HEAD_SCAN:
+            self.head(yaw)
+        self.head(0)
+
     def recall(self):
         self.deadline = time.monotonic() + SEARCH_SECONDS
         self.status = 'STANDING / CALIBRATING'
@@ -658,14 +682,11 @@ class Controller:
         search_deadline = time.monotonic() + SEARCH_SECONDS
         self.deadline = search_deadline
         alignment_deadline = None
-        def scan():
-            self.status = 'HEAD SEARCH'
-            for yaw in HEAD_SCAN:
-                candidate = self.observe(self.head(yaw))
-                if candidate is not None:
-                    return candidate
-            return None
-        candidate = scan()
+        # Head search is a show only: look left and right with no vision processing.
+        # One forward-facing check follows, so a person straight ahead is not
+        # walked past by the body search.
+        self.head_sweep()
+        candidate = self.observe(self.head(0), seconds=SEARCH_OBSERVE_SECONDS)
         hint_direction = None
         if candidate is None and self.args.clap_assist:
             angle = self.clap_hint()
@@ -735,7 +756,7 @@ class Controller:
             if candidate is None and (not searching or
                     (hint_direction is None and not sweeping_right and relative_heading <= -LEFT_PROBE_DEG) or
                     search_turns % 5 == 0):
-                candidate = scan()
+                self.head_sweep()
 
     def posture(self, action, pitch, speed, name):
         self.check()
@@ -752,8 +773,10 @@ class Controller:
         nav.current_yaw, nav.current_pitch = 0, pitch
 
     def manual_walk(self, action):
-        """One supervised gait cycle; no person lock needed for manual motion."""
-        self.deadline = time.monotonic() + 25
+        """Supervised manual walk; no person lock needed. Forward is MANUAL_FORWARD_STEPS
+        gait steps and ends cleanly (no fault) at the stop distance; backward is one cycle."""
+        steps = MANUAL_FORWARD_STEPS if action == 'forward' else 1
+        self.deadline = time.monotonic() + 25 + 5 * steps
         if action == 'backward' and not self.args.allow_backward:
             print('Backward disabled: restart with --allow-backward only after checking rear clearance.', flush=True)
             return
@@ -764,22 +787,32 @@ class Controller:
         if action == 'backward':
             print('SUPERVISED BACKWARD: confirm rear is clear; one cycle only', flush=True)
         def guard():
+            """True to continue; False at the forward stop distance."""
             self.check()
-            if self.args.realsense:
-                try:
-                    nav.target_depth_gate.check(self.args.stop_cm + 15 if action == 'forward' else 0)
-                except ValueError as exc:
-                    raise nav.BodyAbort(str(exc)) from exc
-            else:
+            if not self.args.realsense:
                 raise nav.BodyAbort('Manual walking requires RealSense')
+            try:
+                nav.target_depth_gate.check(self.args.stop_cm + 15 if action == 'forward' else 0)
+            except ValueError as exc:
+                if action == 'forward' and ('stop distance reached' in str(exc) or 'blind zone' in str(exc)):
+                    return False
+                raise nav.BodyAbort(str(exc)) from exc
+            return True
         try:
-            guard()
+            if not guard():
+                print('FORWARD: already at the stop distance', flush=True)
+                return
             if not self.dog.is_legs_done() or not self.dog.is_head_done():
                 raise nav.BodyAbort('Servos busy')
-            self.dog.do_action(action, step_count=1, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
-            end = time.monotonic() + nav.BODY_TURN_TIMEOUT
+            if action == 'forward':
+                print(f'FORWARD {steps} steps - SPACE STOPS', flush=True)
+            self.dog.do_action(action, step_count=steps, speed=nav.BODY_WALK_SPEED, pitch_comp=0)
+            end = time.monotonic() + nav.BODY_TURN_TIMEOUT * steps
             while True:
-                guard()
+                if not guard():
+                    self.dog.body_stop()
+                    print('FORWARD: stop distance reached', flush=True)
+                    break
                 if self.dog.is_legs_done():
                     break
                 if time.monotonic() >= end:
@@ -1120,7 +1153,7 @@ def main():
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
         print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
-        print('Say Come here, Move forward, Move backward, Turn left/right, Stand, Sit, Lie down, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
+        print('Say Come here, Move forward (3 steps), Move backward, Turn left/right, Stand, Sit, Lie down, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:
