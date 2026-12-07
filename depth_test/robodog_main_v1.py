@@ -6,6 +6,7 @@ import math
 import statistics
 from collections import deque
 import queue
+import random
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,12 @@ STATIONARY_OBSERVE_SECONDS = 6.0
 EMPTY_FRAMES_GIVE_UP = 4        # end a pose check early after this many consecutive frames with nobody in view
 VISION_REUSE_SECONDS = 1.5      # a verified pose this fresh is reused instead of re-checking before a correction turn
 MANUAL_FORWARD_STEPS = 3        # gait steps per 'move forward' (was 1)
+# Release (idle) mode
+IDLE_SURVEY_YAW = 45.0          # head yaw used to look left/right before a release move
+IDLE_FORWARD_MARGIN_CM = 45.0   # front must be clear by stop-cm + this to walk forward
+IDLE_TURN_MIN_CM = 70.0         # front and the side being turned toward must be at least this clear
+IDLE_SHAKE_MIN_CM = 30.0        # front clearance needed for the paw to reach out
+IDLE_TURN_DEG = 40.0            # release turns are shorter than the voice Turn command (80)
 HEAD_SCAN = (0, 30, -30)
 ALIGN_ERROR = .25
 POSE_VOTES = 3
@@ -454,6 +461,10 @@ class Controller:
         self.lock = threading.Lock()
         self.last_frame = -1
         self.person_depth_cm = None
+        self.idle_mode = False        # 'release': random moves every so often
+        self.idle_active = False      # a release move is currently running
+        self.idle_next = 0.0
+        self.idle_last = None
         self.deadline = float('inf')
         self.preview = None
         self.preview_lock = threading.Lock()
@@ -821,33 +832,116 @@ class Controller:
         finally:
             self.dog.body_stop()
 
+    def schedule_idle(self, first=False):
+        low, high = (2.0, 4.0) if first else (self.args.release_min, self.args.release_max)
+        self.idle_next = time.monotonic() + random.uniform(low, high)
+
+    def depth_reading(self, after, frames=3, timeout=1.5):
+        """Median closest-object distance (cm) over fresh frames captured after `after`.
+
+        0.0 means blocked or inside the camera's blind zone; None means no fresh depth.
+        """
+        values, last, end = [], -1, time.monotonic() + timeout
+        while len(values) < frames and time.monotonic() < end:
+            self.check()
+            item, _ = self.camera.get()
+            seq, captured, frame = item
+            if seq == last or captured < after:
+                time.sleep(.02)
+                continue
+            last = seq
+            cm = closest_object(frame)['cm']
+            values.append(cm)
+        if len(values) < frames:
+            return None
+        if any(v is None for v in values):
+            return 0.0
+        return statistics.median(values)
+
+    def survey(self):
+        """Look left, ahead and right with the depth camera; returns cm for each."""
+        clear = {}
+        for name, yaw in (('left', -IDLE_SURVEY_YAW), ('front', 0.0), ('right', IDLE_SURVEY_YAW)):
+            clear[name] = self.depth_reading(self.head(yaw))
+        self.head(0)
+        return clear
+
+    def idle_choose(self, clear):
+        """Pick a random release move that the depth survey says is safe."""
+        standing = voice.current_posture == 'standing'
+        options = ['SIT', 'LIE_DOWN', 'WAG_TAIL', 'BARK']
+        if not standing:
+            options.append('STAND')
+        else:
+            front, left, right = clear.get('front'), clear.get('left'), clear.get('right')
+            if front is not None and front >= IDLE_SHAKE_MIN_CM:
+                options.append('SHAKE')
+            if front is not None and front >= self.args.stop_cm + IDLE_FORWARD_MARGIN_CM:
+                options.append('MOVE_FORWARD')
+            if front is not None and front >= IDLE_TURN_MIN_CM:
+                if left is not None and left >= IDLE_TURN_MIN_CM: options.append('TURN_LEFT')
+                if right is not None and right >= IDLE_TURN_MIN_CM: options.append('TURN_RIGHT')
+            # No rear sensor: reverse is only ever used if the operator enabled it.
+            if self.args.allow_backward and front is not None and front >= IDLE_TURN_MIN_CM:
+                options.append('MOVE_BACKWARD')
+        # Do not repeat the move just made, or one that changes nothing.
+        skip = {self.idle_last, {'sitting': 'SIT', 'lying': 'LIE_DOWN'}.get(voice.current_posture)}
+        options = [o for o in options if o not in skip] or options
+        return random.choice(options)
+
+    def idle_act(self):
+        self.deadline = time.monotonic() + 90
+        standing = voice.current_posture == 'standing'
+        clear = self.survey() if standing else {}
+        choice = self.idle_choose(clear)
+        shown = ', '.join(f'{k} {v:.0f}' if v is not None else f'{k} n/a' for k, v in clear.items())
+        print(f'RELEASE: {choice}' + (f' (clearance cm: {shown})' if shown else ''), flush=True)
+        self.idle_last = choice
+        self.status = 'RELEASED - ' + choice
+        self.execute(choice, turn_limit=IDLE_TURN_DEG)
+
+    def execute(self, command, turn_limit=80):
+        """Run one palette command (everything except Come here / Release)."""
+        if command in ('SIT','STAND','LIE_DOWN'):
+            action, pitch, speed, name = {'SIT':('sit',voice.SIT_PITCH,voice.SIT_SPEED,'sitting'), 'STAND':('stand',voice.STAND_PITCH,voice.STAND_SPEED,'standing'), 'LIE_DOWN':('lie',voice.LIE_PITCH,voice.LIE_SPEED,'lying')}[command]
+            self.posture(action,pitch,speed,name)
+        elif command in ('SHAKE','WAG_TAIL','BARK'):
+            # Existing V7 actions may block until their current action ends.
+            voice.execute_command(command)
+            self.check()
+        elif command in ('MOVE_FORWARD','MOVE_BACKWARD'):
+            self.manual_walk('forward' if command == 'MOVE_FORWARD' else 'backward')
+        elif command in ('TURN_LEFT','TURN_RIGHT'):
+            bias=nav.prepare_body()
+            direction=1 if command=='TURN_RIGHT' else -1
+            angle=0
+            for _ in range(10):
+                self.check()
+                if angle>=turn_limit: break
+                angle+=abs(nav.turn_body_cycle(direction,bias,self.camera))
+        else:
+            self.dog.body_stop()
+
     def run_command(self, command):
         cleanup_ok = True
         self.deadline = float('inf')
         self.status = command
+        self.idle_active = command == 'IDLE_ACT'
         try:
             self.check()
             if command == 'COME_HERE':
                 print('RECALL RESULT:', self.recall(), flush=True)
-            elif command in ('SIT','STAND','LIE_DOWN'):
-                action, pitch, speed, name = {'SIT':('sit',voice.SIT_PITCH,voice.SIT_SPEED,'sitting'), 'STAND':('stand',voice.STAND_PITCH,voice.STAND_SPEED,'standing'), 'LIE_DOWN':('lie',voice.LIE_PITCH,voice.LIE_SPEED,'lying')}[command]
-                self.posture(action,pitch,speed,name)
-            elif command in ('SHAKE','WAG_TAIL','BARK'):
-                # Existing V7 actions may block until their current action ends.
-                voice.execute_command(command)
-                self.check()
-            elif command in ('MOVE_FORWARD','MOVE_BACKWARD'):
-                self.manual_walk('forward' if command == 'MOVE_FORWARD' else 'backward')
-            elif command in ('TURN_LEFT','TURN_RIGHT'):
-                bias=nav.prepare_body()
-                direction=1 if command=='TURN_RIGHT' else -1
-                angle=0
-                for _ in range(10):
-                    self.check()
-                    if angle>=80: break
-                    angle+=abs(nav.turn_body_cycle(direction,bias,self.camera))
+            elif command == 'RELEASE':
+                if not self.args.realsense:
+                    print('RELEASE needs the depth camera (--realsense); not entering release mode.', flush=True)
+                else:
+                    self.idle_mode = True
+                    self.schedule_idle(first=True)
+                    print('RELEASE: random moves every few seconds, avoiding obstacles with depth. Say any command to take over; Stop ends it.', flush=True)
+            elif command == 'IDLE_ACT':
+                self.idle_act()
             else:
-                self.dog.body_stop()
+                self.execute(command)
         except Exception as exc:
             with self.lock:
                 if not (isinstance(exc, nav.BodyAbort) and str(exc) == 'Operator stop' and self.intentional_stop):
@@ -855,6 +949,9 @@ class Controller:
                 self.fault = True
                 self.last_fault = str(exc)
             print('TASK STOPPED:', exc, flush=True)
+            if self.idle_mode:
+                print('RELEASE ended by the fault above.', flush=True)
+            self.idle_mode = False
             voice.current_posture = 'unknown'
         finally:
             try:
@@ -881,8 +978,11 @@ class Controller:
                     and not self.intentional_stop and not nav.body_cancel.is_set()
                     and not self.shutdown.is_set())
                 self.recovery_deadline = time.monotonic() + 3.0
+                self.idle_active = False
+                if self.idle_mode and not self.fault:
+                    self.schedule_idle()
                 self.status = ('STOPPED - say Resume' if self.intentional_stop else
-                               'FAULT - inspect, R to rearm') if self.fault else 'LISTENING'
+                               'FAULT - inspect, R to rearm') if self.fault else ('RELEASED' if self.idle_mode else 'LISTENING')
                 if self.recovery_pending:
                     self.status = 'STOPPING - waiting for servos'
                 self.busy.clear()
@@ -929,6 +1029,7 @@ class Controller:
     def stop(self, intentional=False):
         with self.lock:
             self.recovery_pending = False
+            self.idle_mode = False
             self.command_epoch += 1
             # A later voice stop must never downgrade an existing hardware fault.
             self.intentional_stop = intentional and (not self.fault or self.intentional_stop)
@@ -983,8 +1084,13 @@ class Controller:
             if self.fault:
                 print('Command ignored: say Resume.' if self.intentional_stop else 'Command ignored: safety fault; inspect and press R.', flush=True)
                 return
-            if self.busy.is_set() or self.shutdown.is_set():
+            user = command not in ('IDLE_ACT',)
+            if self.shutdown.is_set():
                 return
+            if self.busy.is_set() and not (self.idle_active and user):
+                return                      # a user command during a release move is queued instead
+            if user and command != 'RELEASE':
+                self.idle_mode = False      # the operator took control
             try: self.commands.put_nowait(command)
             except queue.Full: pass
 
@@ -1056,6 +1162,9 @@ class Controller:
             if key==ord('g'): self.dispatch('COME_HERE')
             if self.worker is not None and not self.worker.is_alive():
                 self.worker.join(); self.worker=None
+            if (self.idle_mode and self.worker is None and not self.busy.is_set() and self.commands.empty()
+                    and not self.fault and time.monotonic() >= self.idle_next):
+                self.dispatch('IDLE_ACT')
             if self.worker is None:
                 with self.lock:
                     if not self.fault and not self.commands.empty():
@@ -1085,6 +1194,8 @@ def main():
     mode.add_argument('--unsupervised', action='store_true',
                       help='After a command fault, stop and return to listening once servos are idle; never retry automatically')
     parser.add_argument('--realsense',action=argparse.BooleanOptionalAction,default=True,help='Use aligned RealSense leg depth (default)')
+    parser.add_argument('--release-min',type=float,default=8.0,help='Release mode: minimum seconds between random moves (default 8)')
+    parser.add_argument('--release-max',type=float,default=20.0,help='Release mode: maximum seconds between random moves (default 20)')
     parser.add_argument('--allow-backward',action='store_true',help='Allow supervised one-cycle reverse motion; no rear sensor')
     parser.add_argument('--imgsz',type=int,default=416,choices=[320,416,640])
     parser.add_argument('--steps-per-cycle',type=int,default=None,
@@ -1112,6 +1223,8 @@ def main():
         parser.error('--forward-offset-x must be between -.25 and .25')
     if not math.isfinite(args.align_error) or not .12 <= args.align_error <= .30:
         parser.error('--align-error must be between .12 and .30')
+    if not (math.isfinite(args.release_min) and math.isfinite(args.release_max) and 2 <= args.release_min <= args.release_max <= 600):
+        parser.error('--release-min/--release-max must satisfy 2 <= min <= max <= 600 seconds')
     if args.steps_per_cycle is None: args.steps_per_cycle = 4
     if not math.isfinite(args.step_headroom_cm) or not 10 <= args.step_headroom_cm <= 100: parser.error('--step-headroom-cm must be 10-100')
     if not 1 <= args.steps_per_cycle <= 6: parser.error('--steps-per-cycle must be 1-6')
@@ -1128,8 +1241,8 @@ def main():
     model=YOLO(args.model,task='pose')
     speech=voice.Model(str(voice.MODEL_PATH))
     # Extend the imported voice grammar only in this integrated program.
-    voice.COMMANDS.update({'resume':'RESUME', 'move forward':'MOVE_FORWARD', 'go forward':'MOVE_FORWARD', 'walk forward':'MOVE_FORWARD', 'forward':'MOVE_FORWARD', 'move backward':'MOVE_BACKWARD', 'move backwards':'MOVE_BACKWARD', 'go back':'MOVE_BACKWARD', 'walk backward':'MOVE_BACKWARD', 'backward':'MOVE_BACKWARD'})
-    voice.CONFIDENCE.update({'MOVE_FORWARD':.75,'MOVE_BACKWARD':.80})
+    voice.COMMANDS.update({'resume':'RESUME', 'move forward':'MOVE_FORWARD', 'go forward':'MOVE_FORWARD', 'walk forward':'MOVE_FORWARD', 'forward':'MOVE_FORWARD', 'move backward':'MOVE_BACKWARD', 'move backwards':'MOVE_BACKWARD', 'go back':'MOVE_BACKWARD', 'walk backward':'MOVE_BACKWARD', 'backward':'MOVE_BACKWARD', 'release':'RELEASE', 'free time':'RELEASE'})
+    voice.CONFIDENCE.update({'MOVE_FORWARD':.75,'MOVE_BACKWARD':.80,'RELEASE':.80})
     voice.CONFIDENCE['RESUME'] = .85
     recognizer=voice.KaldiRecognizer(speech,voice.VOSK_RATE,json.dumps(list(voice.COMMANDS)+['[unk]']))
     recognizer.SetWords(True)
@@ -1153,7 +1266,7 @@ def main():
         threading.Thread(target=ctl.listen,args=(recognizer,),daemon=True).start()
         print('Bidirectional search: short left probe, then right sweep; separate alignment budget.', flush=True)
         print(f'Visual recall V9 (V8 + voice resume): {"OFF (legacy)" if args.legacy_straight else "ON"}; forward offset {args.forward_offset_x:+.2f}; alignment tolerance {args.align_error:.2f}', flush=True)
-        print('Say Come here, Move forward (3 steps), Move backward, Turn left/right, Stand, Sit, Lie down, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
+        print('Say Come here, Release, Move forward (3 steps), Move backward, Turn left/right, Stand, Sit, Lie down, Stop, or Resume. G tests recall. SPACE safety stop; R manual rearm; Q quit.',flush=True)
         ctl.loop()
     finally:
         if ctl is not None:
